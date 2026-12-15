@@ -9,8 +9,18 @@ import zipfile
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from PySide6.QtCore import QEvent, QObject, QStandardPaths, Qt, QTimer, QUrl, Slot
-from PySide6.QtGui import QAction, QDesktopServices
+from PySide6.QtCore import (
+    QEvent,
+    QObject,
+    QSettings,
+    QSize,
+    QStandardPaths,
+    Qt,
+    QTimer,
+    QUrl,
+    Slot,
+)
+from PySide6.QtGui import QAction, QDesktopServices, QIcon
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
@@ -41,6 +51,7 @@ from xreepad.storage import (
 
 NOTE_ID_ROLE = int(Qt.ItemDataRole.UserRole)
 AUTO_TITLE_LIMIT = 120
+RECENT_NOTEBOOKS_LIMIT = 10
 MARKDOWN = (
     MarkdownIt("commonmark", {"html": False})
     .enable("strikethrough")
@@ -144,6 +155,26 @@ def _safe_notebook_name(value: str) -> str:
     return name
 
 
+def _normalize_recent_notebooks(
+    paths: list[str], current_path: Path | None = None
+) -> list[str]:
+    candidates = ([str(current_path)] if current_path is not None else []) + paths
+    recent: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        path = Path(candidate).expanduser().resolve()
+        if not (path / DATABASE_NAME).is_file():
+            continue
+        normalized = os.path.normcase(str(path))
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        recent.append(str(path))
+        if len(recent) == RECENT_NOTEBOOKS_LIMIT:
+            break
+    return recent
+
+
 class EditorBridge(QObject):
     def __init__(self, window: "MainWindow") -> None:
         super().__init__(window)
@@ -152,9 +183,24 @@ class EditorBridge(QObject):
     @Slot()
     def editorReady(self) -> None:
         self.window._editor_ready = True
+        for key in self.window.editor_action_keys:
+            if key not in {"edit.undo", "edit.redo"}:
+                self.window.actions[key].setEnabled(True)
         self.window._send_current_document()
         if self.window._pending_editor_focus:
             QTimer.singleShot(0, self.window._focus_editor_body)
+
+    @Slot(bool, bool)
+    def editorHistoryChanged(self, can_undo: bool, can_redo: bool) -> None:
+        self.window.actions["edit.undo"].setEnabled(can_undo)
+        self.window.actions["edit.redo"].setEnabled(can_redo)
+
+    @Slot(bool)
+    def editorModeChanged(self, markdown_mode: bool) -> None:
+        action = self.window.actions["view.markdown"]
+        action.blockSignals(True)
+        action.setChecked(markdown_mode)
+        action.blockSignals(False)
 
     @Slot(str, str)
     def contentChanged(self, mode: str, content: str) -> None:
@@ -216,6 +262,24 @@ class MainWindow(QMainWindow):
         self._editor_html = (
             Path(__file__).parent / "resources" / "editor.html"
         ).read_text(encoding="utf-8")
+        self.settings = QSettings("XreePad", "XreePad")
+        self.actions: dict[str, QAction] = {}
+        self.editor_action_keys = (
+            "edit.undo",
+            "edit.redo",
+            "format.bold",
+            "format.italic",
+            "format.strikethrough",
+            "format.heading_1",
+            "format.heading_2",
+            "format.quote",
+            "format.bulleted_list",
+            "format.numbered_list",
+            "format.code_block",
+            "insert.link",
+            "insert.table",
+            "view.markdown",
+        )
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -224,6 +288,7 @@ class MainWindow(QMainWindow):
 
         self._create_actions()
         self._create_layout()
+        self._bind_editor_shortcuts()
         self._create_editor_channel()
 
         self.notebook_root = (
@@ -243,99 +308,275 @@ class MainWindow(QMainWindow):
     def _create_actions(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
 
-        new_notebook = QAction("New notebook...", self)
-        new_notebook.triggered.connect(self._new_notebook)
-        file_menu.addAction(new_notebook)
-
-        open_notebook = QAction("Open notebook...", self)
-        open_notebook.triggered.connect(self._choose_notebook)
-        file_menu.addAction(open_notebook)
+        file_menu.addAction(
+            self._create_action(
+                "file.new_notebook",
+                "New Notebook...",
+                self._new_notebook,
+                icon="notebook-new",
+            )
+        )
+        file_menu.addAction(
+            self._create_action(
+                "file.open_notebook",
+                "Open Notebook...",
+                self._choose_notebook,
+                icon="notebook-open",
+            )
+        )
 
         file_menu.addSeparator()
 
-        export_action = QAction("Export notebook...", self)
-        export_action.triggered.connect(self._export_current_notebook)
-        file_menu.addAction(export_action)
-
-        restore_action = QAction("Restore notebook...", self)
-        restore_action.triggered.connect(self._restore_notebook)
-        file_menu.addAction(restore_action)
+        file_menu.addAction(
+            self._create_action(
+                "file.export_notebook",
+                "Export Notebook...",
+                self._export_current_notebook,
+            )
+        )
+        file_menu.addAction(
+            self._create_action(
+                "file.restore_notebook",
+                "Restore Notebook...",
+                self._restore_notebook,
+            )
+        )
 
         file_menu.addSeparator()
 
-        exit_action = QAction("Exit", self)
-        exit_action.triggered.connect(self.close)
+        exit_action = self._create_action("file.exit", "Exit", self.close)
         file_menu.addAction(exit_action)
+        self.file_menu = file_menu
+        self.exit_action = exit_action
+        self.recent_notebook_actions: list[QAction] = []
+        self._refresh_recent_notebooks()
+
+        edit_menu = self.menuBar().addMenu("&Edit")
+        edit_menu.addAction(
+            self._create_action(
+                "edit.undo", "Undo", self._undo_editor, shortcut="Ctrl+Z"
+            )
+        )
+        edit_menu.addAction(
+            self._create_action(
+                "edit.redo", "Redo", self._redo_editor, shortcut="Ctrl+Y"
+            )
+        )
+        self.actions["edit.undo"].setEnabled(False)
+        self.actions["edit.redo"].setEnabled(False)
 
         notes_menu = self.menuBar().addMenu("&Notes")
-        new_note = QAction("New note", self)
-        new_note.setShortcut("Ctrl+N")
-        new_note.triggered.connect(self._new_note)
-        notes_menu.addAction(new_note)
+        note_menu_actions = (
+            (
+                "note.new",
+                "New Note",
+                self._new_note,
+                "Ctrl+N",
+                "note-new",
+            ),
+            (
+                "note.new_child",
+                "New Child Note",
+                self._new_child_note,
+                "Ctrl+Shift+N",
+                "note-child",
+            ),
+            (
+                "note.sibling_above",
+                "New Sibling Above",
+                self._create_sibling_above,
+                None,
+                "sibling-above",
+            ),
+            (
+                "note.sibling_below",
+                "New Sibling Below",
+                self._create_sibling_below,
+                None,
+                "sibling-below",
+            ),
+        )
+        for key, text, callback, shortcut, icon in note_menu_actions:
+            notes_menu.addAction(
+                self._create_action(
+                    key, text, callback, shortcut=shortcut, icon=icon
+                )
+            )
+        notes_menu.addSeparator()
+        for key, text, callback, icon in (
+            ("note.move_up", "Move Note Up", self._move_current_note_up, "move-up"),
+            (
+                "note.move_down",
+                "Move Note Down",
+                self._move_current_note_down,
+                "move-down",
+            ),
+            ("note.indent", "Indent Note", self._indent_current_note, "indent"),
+            ("note.outdent", "Outdent Note", self._outdent_current_note, "outdent"),
+        ):
+            notes_menu.addAction(self._create_action(key, text, callback, icon=icon))
+        notes_menu.addSeparator()
+        for key, text, callback, shortcut, icon in (
+            (
+                "note.delete",
+                "Delete Note...",
+                self._delete_current_note,
+                "Ctrl+Delete",
+                "delete",
+            ),
+            (
+                "note.attach",
+                "Attach File...",
+                self._attach_file,
+                "Ctrl+Shift+A",
+                "attach",
+            ),
+        ):
+            notes_menu.addAction(
+                self._create_action(
+                    key, text, callback, shortcut=shortcut, icon=icon
+                )
+            )
 
-        new_child = QAction("New child note", self)
-        new_child.setShortcut("Ctrl+Shift+N")
-        new_child.triggered.connect(self._new_child_note)
-        notes_menu.addAction(new_child)
+        format_menu = self.menuBar().addMenu("F&ormat")
+        for key, text, callback, shortcut in (
+            (
+                "format.bold",
+                "Bold",
+                lambda: self._apply_editor_command("bold"),
+                "Ctrl+B",
+            ),
+            (
+                "format.italic",
+                "Italic",
+                lambda: self._apply_editor_command("italic"),
+                "Ctrl+I",
+            ),
+            (
+                "format.strikethrough",
+                "Strikethrough",
+                lambda: self._apply_editor_command("strikeThrough"),
+                None,
+            ),
+        ):
+            format_menu.addAction(
+                self._create_action(key, text, callback, shortcut=shortcut)
+            )
+        format_menu.addSeparator()
+        for key, text, block in (
+            ("format.heading_1", "Heading 1", "h1"),
+            ("format.heading_2", "Heading 2", "h2"),
+            ("format.quote", "Quote", "blockquote"),
+            ("format.bulleted_list", "Bulleted List", "insertUnorderedList"),
+            ("format.numbered_list", "Numbered List", "insertOrderedList"),
+            ("format.code_block", "Code Block", "pre"),
+        ):
+            if block in {"h1", "h2", "blockquote", "pre"}:
+                callback = lambda command=block: self._apply_editor_block(command)
+            else:
+                callback = lambda command=block: self._apply_editor_command(command)
+            format_menu.addAction(self._create_action(key, text, callback))
 
-        delete_note = QAction("Delete note...", self)
-        delete_note.setShortcut("Ctrl+Delete")
-        delete_note.triggered.connect(self._delete_current_note)
-        notes_menu.addAction(delete_note)
+        insert_menu = self.menuBar().addMenu("&Insert")
+        insert_menu.addAction(
+            self._create_action("insert.link", "Link...", self._insert_editor_link)
+        )
+        insert_menu.addAction(
+            self._create_action("insert.table", "Table...", self._insert_editor_table)
+        )
 
-        attach_action = QAction("Attach file...", self)
-        attach_action.setShortcut("Ctrl+Shift+A")
-        attach_action.triggered.connect(self._attach_file)
-        notes_menu.addAction(attach_action)
+        view_menu = self.menuBar().addMenu("&View")
+        markdown_action = self._create_action(
+            "view.markdown",
+            "Markdown Source Mode",
+            self._set_markdown_mode,
+        )
+        markdown_action.setCheckable(True)
+        view_menu.addAction(markdown_action)
+        for key in self.editor_action_keys:
+            self.actions[key].setEnabled(False)
 
         self.note_toolbar = QToolBar("Note operations", self)
+        self.note_toolbar.setObjectName("noteOperationsToolbar")
         self.note_toolbar.setMovable(False)
-        self.note_toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.note_toolbar.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonIconOnly
+        )
+        self.note_toolbar.setIconSize(QSize(22, 22))
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.note_toolbar)
-
-        toolbar_actions = [
-            ("New note", self._new_note, "Create a top-level note"),
-            ("Child", self._new_child_note, "Create a child of the selected note"),
-        ]
-        for label, callback, tooltip in toolbar_actions:
-            action = QAction(label, self)
-            action.setToolTip(tooltip)
-            action.triggered.connect(callback)
-            self.note_toolbar.addAction(action)
-            if label == "New note":
-                self.toolbar_new_note_action = action
-            else:
-                self.toolbar_new_child_action = action
-
+        for key in ("file.new_notebook", "file.open_notebook"):
+            self.note_toolbar.addAction(self.actions[key])
         self.note_toolbar.addSeparator()
-        self.toolbar_move_up_action = self._add_note_toolbar_action(
-            "Up", self._move_current_note_up, "Move note up among its siblings"
-        )
-        self.toolbar_move_down_action = self._add_note_toolbar_action(
-            "Down", self._move_current_note_down, "Move note down among its siblings"
-        )
-        self.toolbar_indent_action = self._add_note_toolbar_action(
-            "Indent", self._indent_current_note, "Make this note a child of its previous sibling"
-        )
-        self.toolbar_outdent_action = self._add_note_toolbar_action(
-            "Outdent", self._outdent_current_note, "Move this note to its parent's level"
-        )
+        for key in (
+            "note.new",
+            "note.new_child",
+            "note.sibling_above",
+            "note.sibling_below",
+        ):
+            self.note_toolbar.addAction(self.actions[key])
         self.note_toolbar.addSeparator()
-        self.toolbar_attach_action = self._add_note_toolbar_action(
-            "Attach", self._attach_file, "Attach a file to the selected note"
-        )
-        self.toolbar_delete_action = self._add_note_toolbar_action(
-            "Delete", self._delete_current_note, "Delete the selected note and its children"
-        )
+        for key in (
+            "note.move_up",
+            "note.move_down",
+            "note.indent",
+            "note.outdent",
+            "note.delete",
+        ):
+            self.note_toolbar.addAction(self.actions[key])
+        self.note_toolbar.addSeparator()
+        self.note_toolbar.addAction(self.actions["note.attach"])
 
-    def _add_note_toolbar_action(
-        self, label: str, callback, tooltip: str
+    def _create_action(
+        self,
+        key: str,
+        text: str,
+        callback,
+        *,
+        shortcut: str | None = None,
+        icon: str | None = None,
     ) -> QAction:
-        action = QAction(label, self)
-        action.setToolTip(tooltip)
+        action = QAction(text, self)
+        action.setObjectName(key)
+        action.setStatusTip(text)
+        action.setWhatsThis(text)
+        if shortcut is not None:
+            action.setShortcut(shortcut)
+            action.setToolTip(f"{text} ({shortcut})")
+        else:
+            action.setToolTip(text)
+        if icon is not None:
+            icon_path = Path(__file__).parent / "resources" / "icons" / f"{icon}.svg"
+            action.setIcon(QIcon(str(icon_path)))
         action.triggered.connect(callback)
-        self.note_toolbar.addAction(action)
+        self.actions[key] = action
         return action
+
+    def _undo_editor(self) -> None:
+        self.editor.page().runJavaScript("window.editorUndo();")
+
+    def _redo_editor(self) -> None:
+        self.editor.page().runJavaScript("window.editorRedo();")
+
+    def _apply_editor_command(self, command: str) -> None:
+        self.editor.page().runJavaScript(
+            f"window.applyEditorCommand({json.dumps(command)});"
+        )
+
+    def _apply_editor_block(self, block: str) -> None:
+        self.editor.page().runJavaScript(
+            f"window.applyEditorBlock({json.dumps(block)});"
+        )
+
+    def _insert_editor_link(self) -> None:
+        self.editor.page().runJavaScript("window.insertEditorLink();")
+
+    def _insert_editor_table(self) -> None:
+        self.editor.page().runJavaScript("window.insertEditorTable();")
+
+    def _set_markdown_mode(self, markdown_mode: bool) -> None:
+        self.editor.page().runJavaScript(
+            f"window.setMarkdownSourceMode({str(markdown_mode).lower()});"
+        )
 
     def _create_layout(self) -> None:
         self.tree = QTreeWidget()
@@ -371,6 +612,12 @@ class MainWindow(QMainWindow):
         splitter.setSizes([280, 840])
         self.setCentralWidget(splitter)
         self.statusBar().showMessage("Create or open a notebook to begin.")
+
+    def _bind_editor_shortcuts(self) -> None:
+        for key in ("edit.undo", "edit.redo", "format.bold", "format.italic"):
+            action = self.actions[key]
+            action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+            self.editor.addAction(action)
 
     def _create_editor_channel(self) -> None:
         self.channel = QWebChannel(self.editor.page())
@@ -542,9 +789,56 @@ class MainWindow(QMainWindow):
         self._refresh_tree()
         base_url = QUrl.fromLocalFile(str(path) + os.sep)
         self._editor_ready = False
+        for key in self.editor_action_keys:
+            self.actions[key].setEnabled(False)
         self.editor.setHtml(self._editor_html, base_url)
         self.setWindowTitle(f"XreePad — {path.name}")
         self.statusBar().showMessage(str(path))
+        self._remember_recent_notebook(path)
+
+    def _load_recent_notebooks(self) -> list[str]:
+        stored_paths = self.settings.value("recentNotebooks", [], type=list)
+        paths = _normalize_recent_notebooks(
+            [path for path in stored_paths if isinstance(path, str)]
+        )
+        if paths != stored_paths:
+            self.settings.setValue("recentNotebooks", paths)
+        return paths
+
+    def _refresh_recent_notebooks(self) -> None:
+        for action in self.recent_notebook_actions:
+            self.file_menu.removeAction(action)
+            action.deleteLater()
+        self.recent_notebook_actions.clear()
+
+        paths = self._load_recent_notebooks()
+        if not paths:
+            empty_action = QAction("No recent notebooks", self)
+            empty_action.setEnabled(False)
+            self.file_menu.insertAction(self.exit_action, empty_action)
+            self.recent_notebook_actions.append(empty_action)
+            return
+
+        for notebook_path in paths:
+            path = Path(notebook_path)
+            action = QAction(path.name, self)
+            action.setToolTip(notebook_path)
+            action.setStatusTip(notebook_path)
+            action.triggered.connect(
+                lambda checked=False, selected_path=notebook_path: self._open_notebook(
+                    Path(selected_path)
+                )
+            )
+            self.file_menu.insertAction(self.exit_action, action)
+            self.recent_notebook_actions.append(action)
+
+    def _remember_recent_notebook(self, path: Path) -> None:
+        stored_paths = self.settings.value("recentNotebooks", [], type=list)
+        recent_paths = _normalize_recent_notebooks(
+            [item for item in stored_paths if isinstance(item, str)], path
+        )
+        self.settings.setValue("recentNotebooks", recent_paths)
+        self._refresh_recent_notebooks()
 
     def _refresh_tree(self, select_id: str | None = None) -> None:
         self._loading_tree = True
@@ -667,13 +961,18 @@ class MainWindow(QMainWindow):
 
     def _update_note_toolbar_state(self) -> None:
         has_note = self.store is not None and self.current_note_id is not None
-        self.toolbar_new_child_action.setEnabled(has_note)
-        self.toolbar_attach_action.setEnabled(has_note)
-        self.toolbar_delete_action.setEnabled(has_note)
-        self.toolbar_move_up_action.setEnabled(False)
-        self.toolbar_move_down_action.setEnabled(False)
-        self.toolbar_indent_action.setEnabled(False)
-        self.toolbar_outdent_action.setEnabled(False)
+        for key in (
+            "note.new_child",
+            "note.sibling_above",
+            "note.sibling_below",
+            "note.attach",
+            "note.delete",
+            "note.move_up",
+            "note.move_down",
+            "note.indent",
+            "note.outdent",
+        ):
+            self.actions[key].setEnabled(has_note)
         if not has_note:
             return
         try:
@@ -688,16 +987,24 @@ class MainWindow(QMainWindow):
             (i for i, sibling in enumerate(siblings) if sibling["id"] == self.current_note_id),
             -1,
         )
-        self.toolbar_move_up_action.setEnabled(index > 0)
-        self.toolbar_move_down_action.setEnabled(0 <= index < len(siblings) - 1)
-        self.toolbar_indent_action.setEnabled(index > 0)
-        self.toolbar_outdent_action.setEnabled(note["parent_id"] is not None)
+        self.actions["note.move_up"].setEnabled(index > 0)
+        self.actions["note.move_down"].setEnabled(0 <= index < len(siblings) - 1)
+        self.actions["note.indent"].setEnabled(index > 0)
+        self.actions["note.outdent"].setEnabled(note["parent_id"] is not None)
 
     def _new_note(self) -> None:
         self._create_note(parent_id=None)
 
     def _new_child_note(self) -> None:
         self._create_note(parent_id=self.current_note_id)
+
+    def _create_sibling_above(self) -> None:
+        if self.current_note_id is not None:
+            self._create_sibling_note(self.current_note_id, -1)
+
+    def _create_sibling_below(self) -> None:
+        if self.current_note_id is not None:
+            self._create_sibling_note(self.current_note_id, 1)
 
     def _create_note(self, parent_id: str | None) -> None:
         if self.store is None:

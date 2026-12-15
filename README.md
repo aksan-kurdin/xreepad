@@ -6,7 +6,8 @@ The current first slice includes:
 
 - Multiple notebooks, each stored in its own folder with a SQLite database and `attachments` directory.
 - Nested notes, title editing, note deletion, and autosave.
-- A note operations toolbar for creating notes and children, reordering/indenting/outdenting notes, attaching files, and deleting notes.
+- English File, Edit, Notes, Format, Insert, and View menus for notebook and editor actions.
+- An icon-only main toolbar for notebook and note operations, with English tooltips.
 - A WYSIWYG editor with Markdown toolbar actions and an **Edit Markdown** mode.
 - GFM pipe tables with an insert-table dialog, editable visual cells, keyboard
   cell navigation, draggable/numeric column sizing, and context-menu column
@@ -22,8 +23,9 @@ The current first slice includes:
 
 Specialized previews such as an in-note video player, search, and internal document previews are not implemented yet.
 Undo history is limited to the current note-editing session and is not retained after closing or switching notes.
-A recent-opened-notebooks list in the File menu is planned.
 Moving nodes in the tree with the mouse (drag-and-drop) is planned.
+
+The File menu keeps up to 10 recently opened notebooks for quick access.
 
 ## Run from source
 

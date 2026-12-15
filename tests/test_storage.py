@@ -10,6 +10,7 @@ from xreepad.main import (
     GfmMarkdownConverter,
     MARKDOWN,
     _markdown_to_html,
+    _normalize_recent_notebooks,
     _note_id_to_select_after_delete,
     _title_from_pasted_text,
 )
@@ -17,6 +18,34 @@ from xreepad.storage import NotebookStore, export_notebook, restore_notebook
 
 
 class NotebookStoreTests(unittest.TestCase):
+    def test_recent_notebooks_are_valid_deduplicated_and_limited(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            notebooks = []
+            for index in range(12):
+                notebook = root / f"Notebook {index}"
+                notebook.mkdir()
+                (notebook / "notes.db").touch()
+                notebooks.append(notebook)
+
+            recent = _normalize_recent_notebooks(
+                [str(notebooks[0]), str(notebooks[1]), str(root / "Missing")],
+                notebooks[2],
+            )
+
+            self.assertEqual(
+                recent,
+                [
+                    str(notebooks[2].resolve()),
+                    str(notebooks[0].resolve()),
+                    str(notebooks[1].resolve()),
+                ],
+            )
+            self.assertEqual(
+                len(_normalize_recent_notebooks([str(path) for path in notebooks])),
+                10,
+            )
+
     def test_note_metadata_persists_and_migrates_existing_notebooks(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             notebook_path = Path(temporary) / "Notebook"
