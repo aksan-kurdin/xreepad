@@ -25,5 +25,6 @@ xreepad = [
     "resources/*.js",
     "resources/*.css",
     "resources/icons/*.svg",
+    "resources/icons/*.ico",
 ]
 

@@ -131,6 +131,187 @@
       height: auto;
     }
 
+    #visual .video-caret-slot,
+    #visual .attachment-caret-slot {
+      display: inline-block;
+      width: 4px;
+      min-height: 1.6em;
+      vertical-align: middle;
+    }
+
+    #visual .video-attachment {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: flex-start;
+      max-width: 100%;
+      margin: 4px 0;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      background: #f6f8fa;
+      vertical-align: top;
+    }
+
+    #visual .document-attachment {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: stretch;
+      width: min(700px, calc(100vw - 32px));
+      max-width: 100%;
+      margin: 8px 0;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      background: #f6f8fa;
+      vertical-align: top;
+    }
+
+    #visual .attachment-preview-name {
+      padding: 8px 10px;
+      font-weight: 600;
+      overflow-wrap: anywhere;
+    }
+
+    #visual .pdf-preview-stage {
+      display: block;
+      width: 100%;
+      height: 380px;
+      overflow: hidden;
+      background: #ffffff;
+      color: #57606a;
+      text-align: center;
+    }
+
+    #visual .inline-attachment-content {
+      display: block;
+      max-height: 300px;
+      overflow: auto;
+      box-sizing: border-box;
+      padding: 8px 10px;
+      background: #ffffff;
+    }
+
+    #visual .text-attachment-preview {
+      display: block;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      font: 13px/1.5 Consolas, "Courier New", monospace;
+    }
+
+    #visual .csv-preview-table {
+      display: table;
+      width: max-content;
+      min-width: 100%;
+      border-collapse: collapse;
+    }
+
+    #visual .csv-preview-header {
+      display: table-header-group;
+      font-weight: 600;
+      background: #f6f8fa;
+    }
+
+    #visual .csv-preview-row {
+      display: table-row;
+    }
+
+    #visual .csv-preview-header > span,
+    #visual .csv-preview-row > span {
+      display: table-cell;
+      padding: 4px 8px;
+      border: 1px solid #d0d7de;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    #visual .markdown-attachment-preview {
+      display: block;
+      width: 100%;
+      height: 260px;
+      border: 0;
+      background: #ffffff;
+    }
+
+    #visual .attachment-preview-limit,
+    #visual .attachment-preview-error,
+    #visual .attachment-preview-empty {
+      display: block;
+      padding: 4px 8px;
+      color: #57606a;
+      font-size: 12px;
+    }
+
+    #visual .attachment-preview-error {
+      color: #cf222e;
+    }
+
+    #visual .attachment-actions {
+      padding: 8px;
+    }
+
+    #visual .video-screen {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      width: min(560px, calc(100vw - 32px));
+      overflow: hidden;
+      background: #0d1117;
+    }
+
+    #visual .video-display {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      aspect-ratio: 16 / 9;
+      width: 100%;
+      overflow: hidden;
+      background: #0d1117;
+    }
+
+    #visual .video-control-spacer {
+      display: none;
+      flex: 0 0 38px;
+      background: #161b22;
+    }
+
+    #visual .video-attachment.video-playing .video-control-spacer {
+      display: block;
+    }
+
+    #visual .video-attachment-name {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      color: #f0f6fc;
+      overflow-wrap: anywhere;
+    }
+
+    #visual .video-actions {
+      padding: 8px;
+    }
+
+    #visual .video-preview-button,
+    #visual .video-external-open,
+    #visual .attachment-external-open {
+      display: inline-block;
+      padding: 6px 10px;
+      border: 1px solid #d0d7de;
+      border-radius: 5px;
+      background: #ffffff;
+      color: #0969da;
+      cursor: pointer;
+      font-size: 13px;
+    }
+
+    #visual a[href^="attachments/"]::before {
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      margin-right: 5px;
+      background: url("__ATTACHMENT_ICON_DATA_URI__") center / contain no-repeat;
+      content: "";
+      vertical-align: middle;
+    }
+
     #table-dialog {
       width: min(360px, calc(100vw - 48px));
       border: 1px solid #d0d7de;
@@ -266,12 +447,16 @@
     let historyIndex = -1;
     let historyTimer = null;
     let historyVersion = 0;
+    const historyByNote = new Map();
     let currentNoteId = null;
     let tableWidths = [];
     let editorSelectionInTable = false;
     let activeTableCell = null;
     let resizeState = null;
     let tableWidthSaveTimer = null;
+    let activeVideoAttachment = null;
+    let videoOverlayTimer = null;
+    let pdfPreviewTimer = null;
     const visual = document.getElementById("visual");
     const source = document.getElementById("source");
     const modeButton = document.getElementById("mode-button");
@@ -287,8 +472,88 @@
     let savedVisualSelection = null;
     let tableWasInserted = false;
 
-    function setDocument(markdown, html, metadata, noteId) {
+    function forgetActiveVideo() {
+      if (videoOverlayTimer !== null) {
+        clearTimeout(videoOverlayTimer);
+        videoOverlayTimer = null;
+      }
+      if (activeVideoAttachment) {
+        activeVideoAttachment.classList.remove("video-playing");
+      }
+      activeVideoAttachment = null;
+    }
+
+    function stopVideoPreview() {
+      forgetActiveVideo();
+      if (bridge) bridge.stopVideoPreview();
+    }
+
+    function reportVideoOverlayGeometry() {
+      videoOverlayTimer = null;
+      if (activeVideoAttachment && bridge) {
+        if (!visual.contains(activeVideoAttachment)) {
+          stopVideoPreview();
+        } else {
+          const screen = activeVideoAttachment.querySelector(".video-screen");
+          if (!screen) {
+            stopVideoPreview();
+          } else {
+            const rect = screen.getBoundingClientRect();
+            bridge.videoOverlayGeometryChanged(
+              rect.left, rect.top, rect.width, rect.height
+            );
+          }
+        }
+      }
+    }
+
+    function scheduleVideoOverlayGeometry() {
+      if (videoOverlayTimer !== null) return;
+      videoOverlayTimer = setTimeout(reportVideoOverlayGeometry, 30);
+    }
+
+    function reportInlinePdfPreviewGeometry() {
+      pdfPreviewTimer = null;
+      if (!bridge) return;
+      const geometries = Array.from(
+        visual.querySelectorAll(".pdf-preview-stage")
+      ).map(function(stage) {
+        const rect = stage.getBoundingClientRect();
+        return {
+          target: stage.dataset.previewId || "",
+          x: rect.left,
+          y: rect.top,
+          width: rect.width,
+          height: rect.height
+        };
+      });
+      bridge.inlinePdfPreviewGeometryChanged(JSON.stringify(geometries));
+    }
+
+    function scheduleInlinePdfPreviewGeometry() {
+      if (pdfPreviewTimer !== null) return;
+      pdfPreviewTimer = setTimeout(reportInlinePdfPreviewGeometry, 30);
+    }
+
+    function setDocument(markdown, html, metadata, noteId, previousMarkdown) {
+      stopVideoPreview();
       flushTableWidths();
+      if (historyTimer !== null) {
+        clearTimeout(historyTimer);
+        historyTimer = null;
+      }
+      historyVersion += 1;
+      if (
+        currentNoteId !== null &&
+        currentNoteId !== noteId &&
+        typeof previousMarkdown === "string"
+      ) {
+        pushHistory(previousMarkdown);
+        historyByNote.set(currentNoteId, {
+          entries: history.slice(),
+          index: historyIndex,
+        });
+      }
       currentNoteId = noteId;
       tableWidths = metadata && Array.isArray(metadata.table_widths)
         ? metadata.table_widths.map(function(widths) {
@@ -300,22 +565,92 @@
       visual.innerHTML = html;
       applySavedTableWidths();
       visualDirty = false;
-      if (historyTimer !== null) {
-        clearTimeout(historyTimer);
-        historyTimer = null;
+      const savedHistory = noteId === null ? null : historyByNote.get(noteId);
+      if (
+        savedHistory &&
+        savedHistory.index >= 0 &&
+        savedHistory.index < savedHistory.entries.length &&
+        savedHistory.entries[savedHistory.index] === markdown
+      ) {
+        history = savedHistory.entries.slice();
+        historyIndex = savedHistory.index;
+      } else {
+        history = [markdown];
+        historyIndex = 0;
       }
-      historyVersion += 1;
-      history = [markdown];
-      historyIndex = 0;
       updateHistoryButtons();
       source.scrollTop = 0;
       visual.scrollTop = 0;
       suppressChanges = false;
       setMode("visual");
+      scheduleInlinePdfPreviewGeometry();
+    }
+
+    function attachmentDropRange(point) {
+      if (mode !== "visual" || !Array.isArray(point) || point.length !== 2) {
+        return null;
+      }
+      const x = Number(point[0]);
+      const y = Number(point[1]);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+      const target = document.elementFromPoint(x, y);
+      if (
+        !target ||
+        (!visual.contains(target) && target !== visual) ||
+        target.closest('[contenteditable="false"]')
+      ) {
+        return null;
+      }
+
+      let range = null;
+      if (document.caretRangeFromPoint) {
+        range = document.caretRangeFromPoint(x, y);
+      } else if (document.caretPositionFromPoint) {
+        const position = document.caretPositionFromPoint(x, y);
+        if (position) {
+          range = document.createRange();
+          range.setStart(position.offsetNode, position.offset);
+          range.collapse(true);
+        }
+      }
+      if (
+        !range ||
+        (!visual.contains(range.startContainer) && range.startContainer !== visual)
+      ) {
+        return null;
+      }
+      range.collapse(true);
+      return range;
+    }
+
+    function insertDroppedAttachments(point, attachments) {
+      const range = attachmentDropRange(point);
+      if (!range || !Array.isArray(attachments) || !attachments.length) {
+        return false;
+      }
+      const template = document.createElement("template");
+      template.innerHTML = attachments.map(function(attachment) {
+        return attachment.html;
+      }).join("<br>");
+      const lastNode = template.content.lastChild;
+      if (!lastNode) return false;
+      range.insertNode(template.content);
+      range.setStartAfter(lastNode);
+      range.collapse(true);
+      visual.focus();
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      visualDirty = true;
+      emitChange();
+      scheduleVideoOverlayGeometry();
+      scheduleInlinePdfPreviewGeometry();
+      return true;
     }
 
     function setMode(nextMode) {
       mode = nextMode;
+      if (mode === "source") stopVideoPreview();
       document.body.classList.toggle("source-mode", mode === "source");
       modeButton.classList.toggle("active", mode === "source");
       modeButton.textContent = mode === "source" ? "Visual" : "Edit Markdown";
@@ -325,6 +660,7 @@
       } else {
         visual.focus();
       }
+      scheduleInlinePdfPreviewGeometry();
     }
 
     function focusActiveEditor() {
@@ -1119,11 +1455,61 @@
     visual.addEventListener("paste", handlePaste);
     source.addEventListener("paste", handlePaste);
     visual.addEventListener("click", function(event) {
-      const link = event.target.closest("a");
-      if (link && bridge) {
-        event.preventDefault();
-        bridge.openLink(link.getAttribute("href") || link.href);
+      const playButton = event.target.closest("button.video-preview-button");
+      if (!playButton || !bridge) return;
+      const attachment = playButton.closest(".video-attachment");
+      if (!attachment) return;
+      event.preventDefault();
+      if (activeVideoAttachment && activeVideoAttachment !== attachment) {
+        activeVideoAttachment.classList.remove("video-playing");
       }
+      activeVideoAttachment = attachment;
+      attachment.classList.add("video-playing");
+      const screen = attachment.querySelector(".video-screen");
+      if (!screen) return;
+      const rect = screen.getBoundingClientRect();
+      bridge.previewVideo(
+        attachment.dataset.attachmentPath || "",
+        rect.left, rect.top, rect.width, rect.height
+      );
+    });
+    document.addEventListener("scroll", scheduleVideoOverlayGeometry, true);
+    window.addEventListener("resize", scheduleVideoOverlayGeometry);
+    visual.addEventListener("input", scheduleVideoOverlayGeometry);
+    document.addEventListener("scroll", scheduleInlinePdfPreviewGeometry, true);
+    window.addEventListener("resize", scheduleInlinePdfPreviewGeometry);
+    visual.addEventListener("input", scheduleInlinePdfPreviewGeometry);
+
+    function isAttachmentIconClick(link, event) {
+      const line = link.getClientRects()[0];
+      const icon = getComputedStyle(link, "::before");
+      const width = parseFloat(icon.width);
+      const height = parseFloat(icon.height);
+      if (!line || !width || !height) return false;
+      const top = line.top + (line.height - height) / 2;
+      return event.clientX >= line.left
+        && event.clientX < line.left + width
+        && event.clientY >= top
+        && event.clientY < top + height;
+    }
+
+    visual.addEventListener("click", function(event) {
+      const link = event.target.closest("a");
+      if (!link || !bridge) return;
+      const target = link.getAttribute("href") || link.href;
+      event.preventDefault();
+      if (link.classList.contains("video-external-open")
+        || link.classList.contains("attachment-external-open")
+        || !target.startsWith("attachments/")) bridge.openLink(target);
+    });
+    visual.addEventListener("dblclick", function(event) {
+      const link = event.target.closest("a");
+      if (!link || !bridge) return;
+      const target = link.getAttribute("href") || link.href;
+      if (!target.startsWith("attachments/")
+        || !isAttachmentIconClick(link, event)) return;
+      event.preventDefault();
+      bridge.openLink(target);
     });
     visual.addEventListener("pointermove", function(event) {
       if (resizeState) {
@@ -1260,6 +1646,22 @@
     });
 
     window.setDocument = setDocument;
+    window.canInsertAttachmentsAt = function(point) {
+      return attachmentDropRange(point) !== null;
+    };
+    window.insertDroppedAttachments = insertDroppedAttachments;
+    window.hideVideoOverlay = forgetActiveVideo;
+    window.forgetNoteHistory = function(noteIds) {
+      noteIds.forEach(function(noteId) {
+        historyByNote.delete(noteId);
+      });
+      if (noteIds.includes(currentNoteId)) {
+        currentNoteId = null;
+        history = [];
+        historyIndex = -1;
+        updateHistoryButtons();
+      }
+    };
     window.focusActiveEditor = focusActiveEditor;
     window.handleNativeTab = handleNativeTab;
     window.handleNativeVerticalArrow = handleNativeVerticalArrow;

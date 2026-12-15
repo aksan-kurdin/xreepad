@@ -1,17 +1,25 @@
+import re
 import sqlite3
+import struct
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from markdown_it import MarkdownIt
 from markdownify import markdownify
 from xreepad.main import (
     GfmMarkdownConverter,
+    MainWindow,
     MARKDOWN,
+    _attachment_markdown,
     _markdown_to_html,
+    _load_editor_html,
     _normalize_recent_notebooks,
     _note_id_to_select_after_delete,
+    _render_inline_attachment_content,
+    _search_snippet,
     _title_from_pasted_text,
 )
 from xreepad.storage import NotebookStore, export_notebook, restore_notebook
@@ -124,6 +132,225 @@ class NotebookStoreTests(unittest.TestCase):
 
         self.assertEqual(converted, markdown)
 
+    def test_search_snippet_centers_matching_text_case_insensitively(self) -> None:
+        markdown = "Beginning. " + ("unrelated text " * 12) + "Needle phrase. " + (
+            "ending " * 12
+        )
+
+        snippet = _search_snippet(markdown, "needle")
+
+        self.assertIn("Needle phrase", snippet)
+        self.assertTrue(snippet.startswith("…"))
+        self.assertTrue(snippet.endswith("…"))
+
+    def test_attachment_links_use_clip_icon_in_visual_editor_only(self) -> None:
+        editor_html = _load_editor_html()
+        markdown_html = _markdown_to_html("[report](attachments/report.pdf)")
+
+        self.assertIn('#visual a[href^="attachments/"]::before', editor_html)
+        self.assertIn("data:image/svg+xml;base64,", editor_html)
+        self.assertNotIn("__ATTACHMENT_ICON_DATA_URI__", editor_html)
+        self.assertIn(
+            '<span class="document-attachment document-pdf" '
+            'contenteditable="false" '
+            'data-attachment-path="attachments/report.pdf" '
+            'data-markdown-label="report">',
+            markdown_html,
+        )
+        self.assertIn(
+            '<span class="pdf-preview-stage" data-preview-id="pdf-preview-',
+            markdown_html,
+        )
+        self.assertIn(
+            'data-attachment-path="attachments/report.pdf">',
+            markdown_html,
+        )
+        self.assertIn(
+            '<a class="attachment-external-open" '
+            'href="attachments/report.pdf">Open with system app</a>',
+            markdown_html,
+        )
+
+    def test_attachment_markdown_escapes_labels_and_inlines_images(self) -> None:
+        self.assertEqual(
+            _attachment_markdown("a[b].png", "stored.png", "image/png"),
+            r"![a\[b\].png](attachments/stored.png)",
+        )
+        self.assertEqual(
+            _attachment_markdown("notes.txt", "stored.txt", "text/plain"),
+            "[notes.txt](attachments/stored.txt)",
+        )
+
+    def test_attachment_link_opens_external_app_instead_of_preview_dialog(self) -> None:
+        window = MainWindow.__new__(MainWindow)
+        store = Mock()
+        window.store = store
+        window._show_error = Mock()
+        with tempfile.TemporaryDirectory() as temporary:
+            attachment_path = Path(temporary) / "report.pdf"
+            attachment_path.touch()
+            store.attachment_path.return_value = attachment_path
+
+            with patch("xreepad.main.QDesktopServices.openUrl", return_value=True) as open_url:
+                window._open_link("attachments/report.pdf")
+
+        self.assertEqual(
+            Path(open_url.call_args.args[0].toLocalFile()),
+            attachment_path,
+        )
+        window._show_error.assert_not_called()
+
+    def test_text_csv_and_markdown_attachments_have_safe_inline_previews(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            text_file = root / "notes.txt"
+            csv_file = root / "data.csv"
+            markdown_file = root / "guide.md"
+            long_text_file = root / "long.txt"
+            long_csv_file = root / "long.csv"
+            text_file.write_text("<script>bad</script>", encoding="utf-8")
+            csv_file.write_text("Name,Value\nAlice,<script>\n", encoding="utf-8")
+            markdown_file.write_text(
+                "# Guide\n\n![unsafe](https://example.com/secret.png)\n\n**safe**",
+                encoding="utf-8",
+            )
+            long_text_file.write_text("x" * 50_001, encoding="utf-8")
+            long_csv_file.write_text(
+                "Row\n" + "".join(f"{row}\n" for row in range(150)),
+                encoding="utf-8",
+            )
+
+            text_preview = _render_inline_attachment_content(text_file, "txt")
+            csv_preview = _render_inline_attachment_content(csv_file, "csv")
+            markdown_preview = _render_inline_attachment_content(
+                markdown_file, "md"
+            )
+            long_text_preview = _render_inline_attachment_content(
+                long_text_file, "txt"
+            )
+            long_csv_preview = _render_inline_attachment_content(
+                long_csv_file, "csv"
+            )
+
+        self.assertIn("&lt;script&gt;bad&lt;/script&gt;", text_preview)
+        self.assertNotIn("<script>bad</script>", text_preview)
+        self.assertIn("Alice", csv_preview)
+        self.assertIn("&lt;script&gt;", csv_preview)
+        self.assertIn('sandbox="allow-same-origin"', markdown_preview)
+        self.assertIn("&lt;strong&gt;safe&lt;/strong&gt;", markdown_preview)
+        self.assertNotIn("https://example.com/secret.png", markdown_preview)
+        self.assertIn("Preview truncated.", long_text_preview)
+        self.assertIn("first 100 rows", long_csv_preview)
+        self.assertEqual(long_csv_preview.count('role="row"'), 100)
+
+    def test_repeated_pdf_links_get_separate_inline_preview_slots(self) -> None:
+        html = _markdown_to_html(
+            "[copy one](attachments/report.pdf)\n\n"
+            "[copy two](attachments/report.pdf)"
+        )
+        preview_ids = re.findall(r'data-preview-id="([^"]+)"', html)
+
+        self.assertEqual(len(preview_ids), 2)
+        self.assertEqual(len(set(preview_ids)), 2)
+
+    def test_pdf_preview_ids_remain_unique_when_rendered_in_fragments(self) -> None:
+        first = _markdown_to_html("[first.pdf](attachments/first.pdf)")
+        second = _markdown_to_html("[second.pdf](attachments/second.pdf)")
+
+        first_id = re.search(r'data-preview-id="([^"]+)"', first)
+        second_id = re.search(r'data-preview-id="([^"]+)"', second)
+
+        self.assertIsNotNone(first_id)
+        self.assertIsNotNone(second_id)
+        self.assertNotEqual(first_id.group(1), second_id.group(1))
+
+    def test_video_attachments_render_inline_with_system_app_fallback(self) -> None:
+        video_html = _markdown_to_html(
+            "[clip](attachments/recording.webm)\n\n"
+            "[legacy](attachments/recording.avi)\n\n"
+            "[unsafe](attachments/../recording.mp4)"
+        )
+        editor_html = _load_editor_html()
+
+        self.assertIn(
+            '<span class="video-attachment" contenteditable="false" '
+            'data-attachment-path="attachments/recording.webm" '
+            'data-markdown-label="clip">',
+            video_html,
+        )
+        self.assertIn(
+            '<span class="video-caret-slot" contenteditable="true">&#8203;</span>',
+            video_html,
+        )
+        self.assertIn(
+            '</a></span></span><span class="video-caret-slot" '
+            'contenteditable="true">',
+            video_html,
+        )
+        self.assertIn(
+            '<span class="video-screen">',
+            video_html,
+        )
+        self.assertIn(
+            '<button class="video-preview-button" type="button">Play video</button>',
+            video_html,
+        )
+        self.assertIn(
+            '<a class="video-external-open" href="attachments/recording.webm">'
+            "Open with system app</a>",
+            video_html,
+        )
+        self.assertIn("bridge.previewVideo", editor_html)
+        self.assertIn("bridge.videoOverlayGeometryChanged", editor_html)
+        self.assertIn("bridge.stopVideoPreview", editor_html)
+        self.assertIn(
+            '<a href="attachments/recording.avi">legacy</a>',
+            video_html,
+        )
+        self.assertIn(
+            '<a href="attachments/../recording.mp4">unsafe</a>',
+            video_html,
+        )
+
+    def test_document_and_video_previews_round_trip_as_one_attachment_link(self) -> None:
+        window = MainWindow.__new__(MainWindow)
+
+        for original_markdown in (
+            "[sample.mp4](attachments/sample.mp4)",
+            "[report.pdf](attachments/report.pdf)",
+            "[notes.txt](attachments/notes.txt)",
+            "[data.csv](attachments/data.csv)",
+            "[guide.md](attachments/guide.md)",
+            "[guide.markdown](attachments/guide.markdown)",
+            "before [sample.mp4](attachments/sample.mp4) after",
+        ):
+            preview_html = _markdown_to_html(original_markdown)
+            round_trip = window._html_to_markdown(preview_html)
+
+            self.assertEqual(round_trip, original_markdown)
+            self.assertEqual(round_trip.count("attachments/"), 1)
+            self.assertNotIn("\u200b", round_trip)
+
+    def test_video_preview_starts_overlay_at_editor_coordinates(self) -> None:
+        window = MainWindow.__new__(MainWindow)
+        video_overlay = Mock()
+        window._video_overlay = video_overlay
+        store = Mock()
+        window.store = store
+        with tempfile.TemporaryDirectory() as temporary:
+            video_path = Path(temporary) / "recording.mp4"
+            video_path.touch()
+            store.attachment_path.return_value = video_path
+
+            window._preview_video_link(
+                "attachments/recording.mp4", 12.5, 24.5, 560, 315
+            )
+
+        video_overlay.set_video_geometry.assert_called_once_with(
+            12.5, 24.5, 560, 315
+        )
+        video_overlay.play.assert_called_once_with(video_path)
+
     def test_selects_next_note_after_deleting_subtree_or_previous_at_end(self) -> None:
         self.assertEqual(
             _note_id_to_select_after_delete(
@@ -181,6 +408,81 @@ class NotebookStoreTests(unittest.TestCase):
             self.assertFalse(stored_path.exists())
             store.close()
 
+    def test_orphan_attachments_are_removed_only_when_no_note_references_them(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "attachment.txt"
+            source.write_text("attachment", encoding="utf-8")
+            store = NotebookStore(root / "Notebook")
+            owner_id = store.create_note("Owner")
+            other_id = store.create_note("Other")
+            attachment = store.add_attachment(owner_id, source)
+            stored_path = store.attachment_path(attachment["stored_name"])
+            link = f"[attachment](attachments/{attachment['stored_name']})"
+            store.update_note(owner_id, "Owner", link)
+            store.update_note(other_id, "Other", link)
+
+            store.update_note(owner_id, "Owner", "")
+            self.assertEqual(store.cleanup_orphan_attachments(), 0)
+            self.assertTrue(stored_path.is_file())
+
+            store.update_note(other_id, "Other", "")
+            self.assertEqual(store.cleanup_orphan_attachments(), 1)
+            self.assertFalse(stored_path.exists())
+            self.assertEqual(store.list_attachments(owner_id), [])
+            store.close()
+
+    def test_deleting_attachment_owner_preserves_links_from_other_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "attachment.txt"
+            source.write_text("attachment", encoding="utf-8")
+            store = NotebookStore(root / "Notebook")
+            owner_id = store.create_note("Owner")
+            other_id = store.create_note("Other")
+            attachment = store.add_attachment(owner_id, source)
+            stored_path = store.attachment_path(attachment["stored_name"])
+            link = f"[attachment](attachments/{attachment['stored_name']})"
+            store.update_note(owner_id, "Owner", link)
+            store.update_note(other_id, "Other", link)
+
+            store.delete_note(owner_id)
+
+            self.assertTrue(stored_path.is_file())
+            self.assertEqual(
+                [item["id"] for item in store.list_attachments(other_id)],
+                [attachment["id"]],
+            )
+            store.update_note(other_id, "Other", "")
+            self.assertEqual(store.cleanup_orphan_attachments(), 1)
+            self.assertFalse(stored_path.exists())
+            store.close()
+
+    def test_lists_attachments_across_the_notebook(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first_source = root / "zebra.txt"
+            second_source = root / "apple.csv"
+            first_source.write_text("text", encoding="utf-8")
+            second_source.write_text("a,b\n1,2\n", encoding="utf-8")
+            store = NotebookStore(root / "Notebook")
+            first_note = store.create_note("First")
+            second_note = store.create_note("Second")
+            store.add_attachment(first_note, first_source)
+            store.add_attachment(second_note, second_source)
+
+            attachments = store.list_all_attachments()
+
+            self.assertEqual(
+                [attachment["original_name"] for attachment in attachments],
+                ["apple.csv", "zebra.txt"],
+            )
+            self.assertEqual(
+                {attachment["note_id"] for attachment in attachments},
+                {first_note, second_note},
+            )
+            store.close()
+
     def test_move_note_reorders_only_siblings_and_respects_boundaries(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             store = NotebookStore(Path(temporary) / "Notebook")
@@ -200,6 +502,73 @@ class NotebookStoreTests(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 store.move_note(second_id, 2)
+            store.close()
+
+    def test_search_notes_matches_title_and_markdown_case_insensitively(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = NotebookStore(Path(temporary) / "Notebook")
+            title_match_id = store.create_note("Needle in title")
+            body_match_id = store.create_note("Body match")
+            store.create_note("Unrelated")
+            store.update_note(body_match_id, "Body match", "The NEEDLE is in Markdown.")
+
+            results = store.search_notes("needle")
+
+            self.assertEqual(
+                [note["id"] for note in results],
+                [title_match_id, body_match_id],
+            )
+            self.assertEqual(store.search_notes("   "), [])
+            self.assertEqual(store.search_notes("not found"), [])
+            store.close()
+
+    def test_move_note_to_inserts_at_position_and_preserves_subtree(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = NotebookStore(Path(temporary) / "Notebook")
+            first_id = store.create_note("First")
+            moved_id = store.create_note("Moved")
+            last_id = store.create_note("Last")
+            destination_id = store.create_note("Destination")
+            existing_child_id = store.create_note("Existing", parent_id=destination_id)
+            child_id = store.create_note("Child", parent_id=moved_id)
+            grandchild_id = store.create_note("Grandchild", parent_id=child_id)
+
+            self.assertTrue(store.move_note_to(moved_id, destination_id, 0))
+            self.assertEqual(store.get_note(moved_id)["parent_id"], destination_id)
+            self.assertEqual(
+                [note["id"] for note in store.list_siblings(moved_id)],
+                [moved_id, existing_child_id],
+            )
+            self.assertEqual(store.get_note(child_id)["parent_id"], moved_id)
+            self.assertEqual(store.get_note(grandchild_id)["parent_id"], child_id)
+            self.assertEqual(
+                [note["id"] for note in store.list_siblings(first_id)],
+                [first_id, last_id, destination_id],
+            )
+
+            self.assertTrue(store.move_note_to(moved_id, None, 1))
+            self.assertEqual(
+                [note["id"] for note in store.list_siblings(moved_id)],
+                [first_id, moved_id, last_id, destination_id],
+            )
+            self.assertEqual(store.get_note(child_id)["parent_id"], moved_id)
+            self.assertFalse(store.move_note_to(moved_id, None, 1))
+            store.close()
+
+    def test_move_note_to_rejects_cycles_and_invalid_positions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = NotebookStore(Path(temporary) / "Notebook")
+            parent_id = store.create_note("Parent")
+            child_id = store.create_note("Child", parent_id=parent_id)
+
+            with self.assertRaises(ValueError):
+                store.move_note_to(parent_id, child_id, 0)
+            with self.assertRaises(ValueError):
+                store.move_note_to(child_id, None, 2)
+            with self.assertRaises(KeyError):
+                store.move_note_to("missing", None, 0)
+
+            self.assertEqual(store.get_note(child_id)["parent_id"], parent_id)
             store.close()
 
     def test_indent_and_outdent_preserve_tree_and_insert_after_parent(self) -> None:
@@ -291,7 +660,66 @@ class NotebookStoreTests(unittest.TestCase):
             self.assertFalse((root / "outside.txt").exists())
 
 
+class WindowsIconTests(unittest.TestCase):
+    def test_application_icon_contains_multiple_windows_sizes(self) -> None:
+        root = Path(__file__).parents[1]
+        icon_path = root / "src" / "xreepad" / "resources" / "icons" / "xreepad.ico"
+        data = icon_path.read_bytes()
+        reserved, image_type, count = struct.unpack_from("<HHH", data)
+
+        self.assertEqual((reserved, image_type), (0, 1))
+        sizes = {
+            struct.unpack_from("<B", data, 6 + index * 16)[0] or 256
+            for index in range(count)
+        }
+        self.assertEqual(sizes, {16, 24, 32, 48, 64, 128, 256})
+        self.assertIn(
+            '"resources/icons/*.ico"',
+            (root / "pyproject.toml").read_text(encoding="utf-8"),
+        )
+
+
 class MarkdownRoundTripTests(unittest.TestCase):
+    def test_attachment_links_require_double_click_on_clip_icon(self) -> None:
+        editor_path = (
+            Path(__file__).parents[1]
+            / "src"
+            / "xreepad"
+            / "resources"
+            / "editor.html"
+        )
+        editor_html = editor_path.read_text(encoding="utf-8")
+
+        click_start = editor_html.index(
+            'visual.addEventListener("click", function(event)'
+        )
+        click_end = editor_html.index(
+            'visual.addEventListener("dblclick", function(event)', click_start
+        )
+        double_click_end = editor_html.index(
+            'visual.addEventListener("pointermove"', click_end
+        )
+        click_handler = editor_html[click_start:click_end]
+        double_click_handler = editor_html[click_end:double_click_end]
+
+        self.assertIn(
+            'link.classList.contains("video-external-open")',
+            click_handler,
+        )
+        self.assertIn('!target.startsWith("attachments/")', click_handler)
+        self.assertIn(
+            'if (!target.startsWith("attachments/")',
+            double_click_handler,
+        )
+        self.assertIn(
+            "!isAttachmentIconClick(link, event)", double_click_handler
+        )
+        self.assertIn(
+            'getComputedStyle(link, "::before")',
+            editor_html,
+        )
+        self.assertIn("bridge.openLink(target)", double_click_handler)
+
     def test_visual_arrow_navigation_uses_the_active_table_cell(self) -> None:
         editor_path = Path(__file__).parents[1] / "src" / "xreepad" / "resources" / "editor.html"
         editor_html = editor_path.read_text(encoding="utf-8")

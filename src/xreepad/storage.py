@@ -102,6 +102,26 @@ class NotebookStore:
         ).fetchone()
         return self._note_from_row(row) if row is not None else None
 
+    def search_notes(self, query: str) -> list[dict[str, Any]]:
+        term = query.strip().casefold()
+        if not term:
+            return []
+
+        rows = self._connection.execute(
+            "SELECT id, parent_id, title, markdown FROM notes"
+        ).fetchall()
+        matches: list[tuple[int, str, dict[str, Any]]] = []
+        for row in rows:
+            note = dict(row)
+            title_match = term in str(note["title"]).casefold()
+            body_match = term in str(note["markdown"]).casefold()
+            if title_match or body_match:
+                matches.append(
+                    (0 if title_match else 1, str(note["title"]).casefold(), note)
+                )
+        matches.sort(key=lambda match: (match[0], match[1]))
+        return [note for _, _, note in matches]
+
     @staticmethod
     def _note_from_row(row: sqlite3.Row) -> dict[str, Any]:
         note = dict(row)
@@ -139,6 +159,58 @@ class NotebookStore:
                 for order, note_id in enumerate(sibling_ids)
             ],
         )
+
+    def move_note_to(
+        self, note_id: str, parent_id: str | None, index: int
+    ) -> bool:
+        note = self.get_note(note_id)
+        if note is None:
+            raise KeyError(f"Note does not exist: {note_id}")
+        if parent_id is not None and self.get_note(parent_id) is None:
+            raise ValueError(f"Parent note does not exist: {parent_id}")
+
+        ancestor_id = parent_id
+        visited: set[str] = set()
+        while ancestor_id is not None:
+            if ancestor_id == note_id:
+                raise ValueError("A note cannot be moved into its own subtree")
+            if ancestor_id in visited:
+                raise ValueError("The note hierarchy contains a cycle")
+            visited.add(ancestor_id)
+            ancestor = self.get_note(ancestor_id)
+            if ancestor is None:
+                raise ValueError(f"Parent note does not exist: {ancestor_id}")
+            ancestor_id = ancestor["parent_id"]
+
+        source_siblings = self.list_siblings(note_id)
+        source_ids = [
+            str(sibling["id"])
+            for sibling in source_siblings
+            if sibling["id"] != note_id
+        ]
+        destination_rows = self._connection.execute(
+            """
+            SELECT id FROM notes
+            WHERE parent_id IS ? AND id != ?
+            ORDER BY sort_order, title COLLATE NOCASE
+            """,
+            (parent_id, note_id),
+        ).fetchall()
+        destination_ids = [str(row["id"]) for row in destination_rows]
+        if index < 0 or index > len(destination_ids):
+            raise ValueError("Note insertion index is out of range")
+        destination_ids.insert(index, note_id)
+
+        if note["parent_id"] == parent_id:
+            current_ids = [str(sibling["id"]) for sibling in source_siblings]
+            if current_ids == destination_ids:
+                return False
+
+        with self._connection:
+            if note["parent_id"] != parent_id:
+                self._set_sibling_order(source_ids, note["parent_id"])
+            self._set_sibling_order(destination_ids, parent_id)
+        return True
 
     def move_note(self, note_id: str, offset: int) -> bool:
         if offset not in {-1, 1}:
@@ -281,7 +353,7 @@ class NotebookStore:
     def delete_note(self, note_id: str) -> None:
         if self.get_note(note_id) is None:
             raise KeyError(f"Note does not exist: {note_id}")
-        rows = self._connection.execute(
+        descendant_rows = self._connection.execute(
             """
             WITH RECURSIVE descendants(id) AS (
                 SELECT id FROM notes WHERE id = ?
@@ -289,15 +361,80 @@ class NotebookStore:
                 SELECT notes.id FROM notes
                 JOIN descendants ON notes.parent_id = descendants.id
             )
-            SELECT stored_name FROM attachments
-            WHERE note_id IN (SELECT id FROM descendants)
+            SELECT id FROM descendants
             """,
             (note_id,),
         ).fetchall()
-        self._connection.execute("DELETE FROM notes WHERE id = ?", (note_id,))
-        self._connection.commit()
-        for row in rows:
-            (self.attachments_dir / row["stored_name"]).unlink(missing_ok=True)
+        deleted_note_ids = {str(row["id"]) for row in descendant_rows}
+        attachment_rows = self._connection.execute(
+            """
+            SELECT id, stored_name FROM attachments
+            WHERE note_id IN (SELECT id FROM (
+                WITH RECURSIVE descendants(id) AS (
+                    SELECT id FROM notes WHERE id = ?
+                    UNION ALL
+                    SELECT notes.id FROM notes
+                    JOIN descendants ON notes.parent_id = descendants.id
+                )
+                SELECT id FROM descendants
+            ))
+            """,
+            (note_id,),
+        ).fetchall()
+        remaining_notes = self._connection.execute(
+            "SELECT id, markdown FROM notes"
+        ).fetchall()
+        retained_for_note: dict[str, str] = {}
+        for attachment in attachment_rows:
+            reference = f"{ATTACHMENTS_DIRECTORY}/{attachment['stored_name']}".casefold()
+            target_note = next(
+                (
+                    str(row["id"])
+                    for row in remaining_notes
+                    if row["id"] not in deleted_note_ids
+                    and reference in str(row["markdown"]).casefold()
+                ),
+                None,
+            )
+            if target_note is not None:
+                retained_for_note[str(attachment["id"])] = target_note
+
+        with self._connection:
+            for attachment_id, target_note_id in retained_for_note.items():
+                self._connection.execute(
+                    "UPDATE attachments SET note_id = ? WHERE id = ?",
+                    (target_note_id, attachment_id),
+                )
+            self._connection.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+
+        for attachment in attachment_rows:
+            if str(attachment["id"]) not in retained_for_note:
+                self.attachment_path(str(attachment["stored_name"])).unlink(
+                    missing_ok=True
+                )
+
+    def cleanup_orphan_attachments(self) -> int:
+        note_rows = self._connection.execute(
+            "SELECT markdown FROM notes"
+        ).fetchall()
+        markdown_documents = [str(row["markdown"]).casefold() for row in note_rows]
+        attachment_rows = self._connection.execute(
+            "SELECT id, stored_name FROM attachments ORDER BY id"
+        ).fetchall()
+        removed = 0
+        for attachment in attachment_rows:
+            stored_name = str(attachment["stored_name"])
+            reference = f"{ATTACHMENTS_DIRECTORY}/{stored_name}".casefold()
+            if any(reference in markdown for markdown in markdown_documents):
+                continue
+            self.attachment_path(stored_name).unlink(missing_ok=True)
+            with self._connection:
+                self._connection.execute(
+                    "DELETE FROM attachments WHERE id = ?",
+                    (attachment["id"],),
+                )
+            removed += 1
+        return removed
 
     def add_attachment(self, note_id: str, source_path: str | Path) -> dict[str, Any]:
         if self.get_note(note_id) is None:
@@ -351,6 +488,18 @@ class NotebookStore:
             FROM attachments WHERE note_id = ? ORDER BY added_at, original_name COLLATE NOCASE
             """,
             (note_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_all_attachments(self) -> list[dict[str, Any]]:
+        rows = self._connection.execute(
+            """
+            SELECT a.id, a.note_id, a.stored_name, a.original_name, a.content_type,
+                   a.file_size, a.added_at, n.title AS note_title
+            FROM attachments AS a
+            JOIN notes AS n ON n.id = a.note_id
+            ORDER BY a.original_name COLLATE NOCASE, a.stored_name
+            """
         ).fetchall()
         return [dict(row) for row in rows]
 
