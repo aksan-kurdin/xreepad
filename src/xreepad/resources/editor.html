@@ -1,0 +1,1255 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+  <style>
+    :root {
+      color-scheme: light;
+      font: 15px "Segoe UI", sans-serif;
+      color: #24292f;
+      background: #ffffff;
+    }
+
+    body {
+      margin: 0;
+      min-width: 320px;
+    }
+
+    .toolbar {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 10px 12px;
+      border-bottom: 1px solid #d8dee4;
+      background: #f6f8fa;
+    }
+
+    button {
+      min-width: 34px;
+      min-height: 32px;
+      border: 1px solid #d0d7de;
+      border-radius: 5px;
+      background: #ffffff;
+      color: inherit;
+      cursor: pointer;
+    }
+
+    button:hover {
+      background: #eef2f6;
+    }
+
+    button:disabled {
+      cursor: default;
+      opacity: 0.45;
+    }
+
+    button.active {
+      border-color: #0969da;
+      color: #0969da;
+    }
+
+    .separator {
+      width: 1px;
+      margin: 3px 2px;
+      background: #d8dee4;
+    }
+
+    #visual, #source {
+      box-sizing: border-box;
+      width: 100%;
+      min-height: calc(100vh - 60px);
+      padding: 8px 26px 48px;
+      border: 0;
+      outline: 0;
+      background: #ffffff;
+      font: 16px/1.6 "Segoe UI", sans-serif;
+    }
+
+    #visual:empty::before {
+      color: #8c959f;
+      content: "Start writing your note...";
+    }
+
+    .tab-character {
+      white-space: pre;
+      tab-size: 4;
+    }
+
+    #visual > :first-child {
+      margin-top: 0;
+    }
+
+    #visual h1, #visual h2, #visual h3 {
+      line-height: 1.25;
+      margin-top: 1.4em;
+    }
+
+    #visual blockquote {
+      margin-left: 0;
+      padding-left: 14px;
+      border-left: 3px solid #d0d7de;
+      color: #57606a;
+    }
+
+    #visual pre {
+      overflow-x: auto;
+      padding: 12px;
+      border-radius: 6px;
+      background: #f6f8fa;
+    }
+
+    #visual table {
+      width: 100%;
+      margin: 16px 0;
+      border-collapse: collapse;
+    }
+
+    #visual table.resized-table {
+      table-layout: fixed;
+    }
+
+    #visual th, #visual td {
+      min-width: 48px;
+      padding: 7px 10px;
+      border: 1px solid #d0d7de;
+      text-align: left;
+      vertical-align: top;
+    }
+
+    #visual th {
+      background: #f6f8fa;
+      font-weight: 600;
+    }
+
+    #visual img {
+      max-width: 100%;
+      height: auto;
+    }
+
+    #table-dialog {
+      width: min(360px, calc(100vw - 48px));
+      border: 1px solid #d0d7de;
+      border-radius: 8px;
+      box-shadow: 0 8px 32px rgb(31 35 40 / 20%);
+      color: #24292f;
+    }
+
+    #table-dialog::backdrop {
+      background: rgb(31 35 40 / 28%);
+    }
+
+    #table-context-menu {
+      position: fixed;
+      z-index: 2;
+      min-width: 190px;
+      padding: 4px;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      background: #ffffff;
+      box-shadow: 0 4px 16px rgb(31 35 40 / 20%);
+    }
+
+    #table-context-menu[hidden] {
+      display: none;
+    }
+
+    #table-context-menu button {
+      display: block;
+      width: 100%;
+      padding: 6px 9px;
+      border: 0;
+      text-align: left;
+    }
+
+    .table-dialog-fields, .table-dialog-actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .table-dialog-fields label {
+      display: grid;
+      flex: 1;
+      gap: 5px;
+      font-size: 13px;
+    }
+
+    .table-dialog-fields input {
+      box-sizing: border-box;
+      width: 100%;
+      min-height: 34px;
+      padding: 4px 8px;
+      border: 1px solid #d0d7de;
+      border-radius: 5px;
+      font: inherit;
+    }
+
+    .table-dialog-actions {
+      justify-content: flex-end;
+      margin-top: 18px;
+    }
+
+    #source {
+      display: none;
+      resize: vertical;
+      font: 14px/1.55 Consolas, "Courier New", monospace;
+      tab-size: 4;
+    }
+
+    body.source-mode #visual {
+      display: none;
+    }
+
+    body.source-mode #source {
+      display: block;
+    }
+
+    .spacer {
+      flex: 1;
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar" role="toolbar" aria-label="Markdown formatting">
+    <button type="button" id="undo-button" title="Undo (Ctrl+Z)" disabled>Undo</button>
+    <button type="button" id="redo-button" title="Redo (Ctrl+Y)" disabled>Redo</button>
+    <span class="separator"></span>
+    <button type="button" data-command="bold" title="Bold (Ctrl+B)"><strong>B</strong></button>
+    <button type="button" data-command="italic" title="Italic (Ctrl+I)"><em>I</em></button>
+    <button type="button" data-command="strikeThrough" title="Strikethrough"><s>S</s></button>
+    <span class="separator"></span>
+    <button type="button" data-block="h1" title="Heading 1">H1</button>
+    <button type="button" data-block="h2" title="Heading 2">H2</button>
+    <button type="button" data-block="blockquote" title="Quote">❝</button>
+    <button type="button" data-command="insertUnorderedList" title="Bulleted list">• List</button>
+    <button type="button" data-command="insertOrderedList" title="Numbered list">1. List</button>
+    <button type="button" data-block="pre" title="Code block">&lt;/&gt;</button>
+    <button type="button" id="table-button" title="Insert a Markdown table">Table</button>
+    <button type="button" id="link-button" title="Insert link">Link</button>
+    <span class="spacer"></span>
+    <button type="button" id="mode-button" title="Toggle Markdown source">Edit Markdown</button>
+  </div>
+  <dialog id="table-dialog">
+    <h3>Insert table</h3>
+    <div class="table-dialog-fields">
+      <label>Data rows (excluding header)
+        <input id="table-rows" type="number" min="1" max="20" value="2">
+      </label>
+      <label>Columns
+        <input id="table-columns" type="number" min="1" max="20" value="2">
+      </label>
+    </div>
+    <div class="table-dialog-actions">
+      <button type="button" id="cancel-table">Cancel</button>
+      <button type="button" id="insert-table">Insert table</button>
+    </div>
+  </dialog>
+  <div id="visual" contenteditable="true" spellcheck="true" aria-label="Note editor"></div>
+  <textarea id="source" aria-label="Markdown source"></textarea>
+  <div id="table-context-menu" hidden role="menu" aria-label="Table column">
+    <button type="button" data-table-action="width">Set column width...</button>
+    <button type="button" data-table-action="insert-left">Insert column left</button>
+    <button type="button" data-table-action="insert-right">Insert column right</button>
+  </div>
+
+  <script>
+    let bridge = null;
+    let mode = "visual";
+    let suppressChanges = false;
+    let visualDirty = false;
+    let history = [];
+    let historyIndex = -1;
+    let historyTimer = null;
+    let historyVersion = 0;
+    let currentNoteId = null;
+    let tableWidths = [];
+    let editorSelectionInTable = false;
+    let activeTableCell = null;
+    let resizeState = null;
+    let tableWidthSaveTimer = null;
+    const visual = document.getElementById("visual");
+    const source = document.getElementById("source");
+    const modeButton = document.getElementById("mode-button");
+    const undoButton = document.getElementById("undo-button");
+    const redoButton = document.getElementById("redo-button");
+    const tableButton = document.getElementById("table-button");
+    const tableDialog = document.getElementById("table-dialog");
+    const tableRows = document.getElementById("table-rows");
+    const tableColumns = document.getElementById("table-columns");
+    const tableContextMenu = document.getElementById("table-context-menu");
+    const historyLimit = 100;
+    let savedSourceSelection = null;
+    let savedVisualSelection = null;
+    let tableWasInserted = false;
+
+    new QWebChannel(qt.webChannelTransport, function(channel) {
+      bridge = channel.objects.bridge;
+      bridge.editorReady();
+      notifyEditorFocus();
+      notifyEditorSelection(true);
+    });
+
+    function setDocument(markdown, html, metadata, noteId) {
+      flushTableWidths();
+      currentNoteId = noteId;
+      tableWidths = metadata && Array.isArray(metadata.table_widths)
+        ? metadata.table_widths.map(function(widths) {
+          return Array.isArray(widths) ? widths.slice() : null;
+        })
+        : [];
+      suppressChanges = true;
+      source.value = markdown;
+      visual.innerHTML = html;
+      applySavedTableWidths();
+      visualDirty = false;
+      if (historyTimer !== null) {
+        clearTimeout(historyTimer);
+        historyTimer = null;
+      }
+      historyVersion += 1;
+      history = [markdown];
+      historyIndex = 0;
+      updateHistoryButtons();
+      source.scrollTop = 0;
+      visual.scrollTop = 0;
+      suppressChanges = false;
+      setMode("visual");
+    }
+
+    function setMode(nextMode) {
+      mode = nextMode;
+      document.body.classList.toggle("source-mode", mode === "source");
+      modeButton.classList.toggle("active", mode === "source");
+      modeButton.textContent = mode === "source" ? "Visual" : "Edit Markdown";
+      if (mode === "source") {
+        source.focus();
+      } else {
+        visual.focus();
+      }
+    }
+
+    function focusActiveEditor() {
+      if (mode === "source") {
+        source.focus();
+        const end = source.value.length;
+        source.setSelectionRange(end, end);
+        return;
+      }
+      visual.focus();
+      const selection = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(visual);
+      range.collapse(false);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+
+    function insertVisualTab() {
+      const selection = window.getSelection();
+      if (!selection || !selection.rangeCount) return;
+      const range = selection.getRangeAt(0);
+      if (!visual.contains(range.startContainer) && range.startContainer !== visual) return;
+      range.deleteContents();
+      const tab = document.createElement("span");
+      tab.className = "tab-character";
+      tab.textContent = "\t";
+      range.insertNode(tab);
+      range.setStartAfter(tab);
+      range.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      visualDirty = true;
+      emitChange();
+    }
+
+    function removeVisualTab() {
+      const selection = window.getSelection();
+      if (!selection || !selection.isCollapsed || !selection.rangeCount) return;
+      const range = selection.getRangeAt(0);
+      const container = range.startContainer;
+      let tab = null;
+      if (container.nodeType === Node.ELEMENT_NODE && range.startOffset > 0) {
+        const previous = container.childNodes[range.startOffset - 1];
+        if (previous.nodeType === Node.ELEMENT_NODE &&
+            previous.classList.contains("tab-character")) {
+          tab = previous;
+        }
+      } else if (container.nodeType === Node.TEXT_NODE) {
+        const parent = container.parentElement;
+        if (range.startOffset > 0 && parent &&
+            parent.classList.contains("tab-character") &&
+            container.textContent[range.startOffset - 1] === "\t") {
+          container.deleteData(range.startOffset - 1, 1);
+          visualDirty = true;
+          emitChange();
+          return;
+        }
+        const previous = container.previousSibling;
+        if (previous && previous.nodeType === Node.ELEMENT_NODE &&
+            previous.classList.contains("tab-character")) {
+          tab = previous;
+        }
+      }
+      if (!tab) return;
+      const parent = tab.parentNode;
+      const position = Array.prototype.indexOf.call(parent.childNodes, tab);
+      tab.remove();
+      if (container === parent) {
+        range.setStart(parent, Math.min(position, range.startOffset));
+        range.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      visualDirty = true;
+      emitChange();
+    }
+
+    function insertSourceTab() {
+      const start = source.selectionStart;
+      const end = source.selectionEnd;
+      source.setRangeText("\t", start, end, "end");
+      emitChange();
+    }
+
+    function removeSourceTab() {
+      const start = source.selectionStart;
+      const end = source.selectionEnd;
+      const lineStart = source.value.lastIndexOf("\n", start - 1) + 1;
+      const tabPosition = start > 0 && source.value[start - 1] === "\t"
+        ? start - 1
+        : source.value[lineStart] === "\t" ? lineStart : -1;
+      if (tabPosition < 0) return;
+      source.setRangeText("", tabPosition, tabPosition + 1, "preserve");
+      source.setSelectionRange(
+        Math.max(tabPosition, start - 1),
+        Math.max(tabPosition, end - 1)
+      );
+      emitChange();
+    }
+
+    function editorBodyIsEmpty() {
+      if (mode === "source") return source.value.trim() === "";
+      return visual.innerText.trim() === "" &&
+        !visual.querySelector("img, table, hr, video, audio, iframe, a");
+    }
+
+    function emitChange() {
+      if (suppressChanges || !bridge) return;
+      if (mode === "source") {
+        bridge.contentChanged("source", source.value);
+      } else {
+        bridge.contentChanged("visual", visual.innerHTML);
+      }
+      scheduleHistoryCapture();
+    }
+
+    function updateHistoryButtons() {
+      undoButton.disabled = historyIndex <= 0;
+      redoButton.disabled = historyIndex < 0 || historyIndex >= history.length - 1;
+    }
+
+    function pushHistory(markdown) {
+      if (historyIndex >= 0 && history[historyIndex] === markdown) return;
+      history = history.slice(0, historyIndex + 1);
+      history.push(markdown);
+      if (history.length > historyLimit) {
+        history.shift();
+      }
+      historyIndex = history.length - 1;
+      updateHistoryButtons();
+    }
+
+    function captureHistory(callback) {
+      const version = ++historyVersion;
+      const save = function(markdown) {
+        if (version !== historyVersion) return;
+        pushHistory(markdown);
+        if (callback) callback();
+      };
+      if (mode === "source" || !visualDirty) {
+        save(source.value);
+      } else {
+        bridge.htmlToMarkdown(visual.innerHTML, save);
+      }
+    }
+
+    function scheduleHistoryCapture() {
+      if (historyTimer !== null) {
+        clearTimeout(historyTimer);
+      }
+      historyTimer = setTimeout(function() {
+        historyTimer = null;
+        captureHistory();
+      }, 400);
+    }
+
+    function restoreHistory(index) {
+      if (index < 0 || index >= history.length || !bridge) return;
+      if (historyTimer !== null) {
+        clearTimeout(historyTimer);
+        historyTimer = null;
+      }
+      const version = ++historyVersion;
+      const restoreMode = mode;
+      const markdown = history[index];
+      historyIndex = index;
+      updateHistoryButtons();
+      bridge.markdownToHtml(markdown, function(html) {
+        if (version !== historyVersion) return;
+        suppressChanges = true;
+        source.value = markdown;
+        visual.innerHTML = html;
+        applySavedTableWidths();
+        visualDirty = false;
+        suppressChanges = false;
+        setMode(restoreMode);
+        bridge.contentChanged("source", markdown);
+      });
+    }
+
+    function moveHistory(direction) {
+      restoreHistory(historyIndex + direction);
+    }
+
+    function requestHistoryMove(direction) {
+      if (historyTimer !== null) {
+        clearTimeout(historyTimer);
+        historyTimer = null;
+        captureHistory(function() {
+          moveHistory(direction);
+        });
+        return;
+      }
+      moveHistory(direction);
+    }
+
+    function toggleMode() {
+      if (mode === "visual") {
+        const switchToSource = function(markdown) {
+          suppressChanges = true;
+          source.value = markdown;
+          suppressChanges = false;
+          setMode("source");
+        };
+        if (visualDirty) {
+          bridge.htmlToMarkdown(visual.innerHTML, switchToSource);
+        } else {
+          switchToSource(source.value);
+        }
+      } else {
+        bridge.markdownToHtml(source.value, function(html) {
+          suppressChanges = true;
+          visual.innerHTML = html;
+          applySavedTableWidths();
+          visualDirty = false;
+          suppressChanges = false;
+          setMode("visual");
+        });
+      }
+    }
+
+    function saveTableSelection(event) {
+      event.preventDefault();
+      if (mode === "source") {
+        savedSourceSelection = {
+          start: source.selectionStart,
+          end: source.selectionEnd
+        };
+        savedVisualSelection = null;
+        return;
+      }
+      const selection = window.getSelection();
+      savedVisualSelection = selection && selection.rangeCount &&
+        selection.anchorNode && visual.contains(selection.anchorNode)
+        ? selection.getRangeAt(0).cloneRange()
+        : null;
+      savedSourceSelection = null;
+    }
+
+    function restoreTableSelection() {
+      if (mode === "source") {
+        source.focus();
+        if (savedSourceSelection) {
+          source.setSelectionRange(
+            savedSourceSelection.start,
+            savedSourceSelection.end
+          );
+        } else {
+          source.setSelectionRange(source.value.length, source.value.length);
+        }
+        return;
+      }
+      visual.focus();
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      if (savedVisualSelection) {
+        selection.addRange(savedVisualSelection);
+      } else {
+        const range = document.createRange();
+        range.selectNodeContents(visual);
+        range.collapse(false);
+        selection.addRange(range);
+      }
+    }
+
+    function insertMarkdownTable(rows, columns) {
+      const headers = Array.from({length: columns}, function(_, index) {
+        return "Column " + (index + 1);
+      });
+      const lines = [
+        "| " + headers.join(" | ") + " |",
+        "| " + headers.map(function() { return "---"; }).join(" | ") + " |"
+      ];
+      for (let row = 0; row < rows; row += 1) {
+        lines.push("| " + headers.map(function() { return ""; }).join(" | ") + " |");
+      }
+      const table = lines.join("\n");
+      const start = savedSourceSelection ? savedSourceSelection.start : source.selectionStart;
+      const end = savedSourceSelection ? savedSourceSelection.end : source.selectionEnd;
+      const before = source.value.slice(0, start);
+      const after = source.value.slice(end);
+      const prefix = before && !before.endsWith("\n") ? "\n\n" : "";
+      const suffix = after && !after.startsWith("\n") ? "\n\n" : "";
+      source.setRangeText(prefix + table + suffix, start, end, "end");
+      const cursor = start + prefix.length + table.length;
+      source.focus();
+      source.setSelectionRange(cursor, cursor);
+      emitChange();
+    }
+
+    function insertVisualTable(rows, columns) {
+      restoreTableSelection();
+      const previousTables = Array.from(visual.querySelectorAll("table"));
+      const headers = Array.from({length: columns}, function(_, index) {
+        return "<th>Column " + (index + 1) + "</th>";
+      }).join("");
+      const bodyRows = Array.from({length: rows}, function() {
+        const cells = Array.from({length: columns}, function() {
+          return "<td><br></td>";
+        }).join("");
+        return "<tr>" + cells + "</tr>";
+      }).join("");
+      const table = "<table><thead><tr>" + headers + "</tr></thead>" +
+        "<tbody>" + bodyRows + "</tbody></table><p><br></p>";
+      document.execCommand("insertHTML", false, table);
+      const tables = Array.from(visual.querySelectorAll("table"));
+      const insertedTable = tables.find(function(candidate) {
+        return !previousTables.includes(candidate);
+      });
+      const tableIndex = insertedTable ? tables.indexOf(insertedTable) : -1;
+      if (tableIndex >= 0) {
+        tableWidths.splice(tableIndex, 0, null);
+      }
+      const firstCell = insertedTable
+        ? insertedTable.querySelector("tbody td")
+        : null;
+      if (firstCell) {
+        const range = document.createRange();
+        range.selectNodeContents(firstCell);
+        range.collapse(true);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        activeTableCell = firstCell;
+      }
+      applySavedTableWidths();
+      visualDirty = true;
+      emitChange();
+    }
+
+    function tableColumnCount(table) {
+      return table.rows.length ? table.rows[0].cells.length : 0;
+    }
+
+    function tableIndex(table) {
+      return Array.from(visual.querySelectorAll("table")).indexOf(table);
+    }
+
+    function validColumnWidths(widths, columnCount) {
+      return Array.isArray(widths) &&
+        widths.length === columnCount &&
+        widths.every(function(width) {
+          return Number.isFinite(width) && width >= 48 && width <= 1200;
+        });
+    }
+
+    function applyColumnWidths(table, widths) {
+      let colgroup = Array.from(table.children).find(function(child) {
+        return child.tagName === "COLGROUP";
+      });
+      if (!colgroup) {
+        colgroup = document.createElement("colgroup");
+        table.insertBefore(colgroup, table.firstChild);
+      }
+      while (colgroup.children.length < widths.length) {
+        colgroup.appendChild(document.createElement("col"));
+      }
+      while (colgroup.children.length > widths.length) {
+        colgroup.lastElementChild.remove();
+      }
+      widths.forEach(function(width, index) {
+        colgroup.children[index].style.width = width + "px";
+      });
+      table.classList.add("resized-table");
+      table.style.width = widths.reduce(function(total, width) {
+        return total + width;
+      }, 0) + "px";
+    }
+
+    function applySavedTableWidths() {
+      Array.from(visual.querySelectorAll("table")).forEach(function(table, index) {
+        const widths = tableWidths[index];
+        if (validColumnWidths(widths, tableColumnCount(table))) {
+          applyColumnWidths(table, widths);
+        }
+      });
+    }
+
+    function readColumnWidths(table) {
+      const index = tableIndex(table);
+      const saved = tableWidths[index];
+      if (validColumnWidths(saved, tableColumnCount(table))) return saved.slice();
+      const cells = table.rows.length ? Array.from(table.rows[0].cells) : [];
+      return cells.map(function(cell) {
+        return Math.max(48, Math.min(1200, Math.round(cell.getBoundingClientRect().width)));
+      });
+    }
+
+    function queueTableWidthsSave() {
+      if (!bridge || !currentNoteId) return;
+      if (tableWidthSaveTimer !== null) clearTimeout(tableWidthSaveTimer);
+      const noteId = currentNoteId;
+      const serialized = JSON.stringify(tableWidths);
+      tableWidthSaveTimer = setTimeout(function() {
+        tableWidthSaveTimer = null;
+        bridge.tableWidthsChanged(noteId, serialized);
+      }, 250);
+    }
+
+    function flushTableWidths() {
+      if (tableWidthSaveTimer !== null) {
+        clearTimeout(tableWidthSaveTimer);
+        tableWidthSaveTimer = null;
+        if (bridge && currentNoteId) {
+          bridge.tableWidthsChanged(currentNoteId, JSON.stringify(tableWidths));
+        }
+      }
+    }
+
+    function saveTableWidthsFor(table, widths) {
+      const index = tableIndex(table);
+      if (index < 0) return;
+      while (tableWidths.length <= index) tableWidths.push(null);
+      tableWidths[index] = widths;
+      queueTableWidthsSave();
+    }
+
+    function focusTableCell(cell, atEnd) {
+      if (!cell) return;
+      activeTableCell = cell;
+      visual.focus();
+      const range = document.createRange();
+      range.selectNodeContents(cell);
+      range.collapse(!atEnd);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+
+    function moveToTableCell(cell, direction, addRowAtEnd) {
+      const table = cell.closest("table");
+      if (!table) return false;
+      const cells = Array.from(table.rows).flatMap(function(row) {
+        return Array.from(row.cells);
+      });
+      const currentIndex = cells.indexOf(cell);
+      const nextIndex = currentIndex + direction;
+      if (nextIndex >= 0 && nextIndex < cells.length) {
+        focusTableCell(cells[nextIndex], false);
+        return true;
+      }
+      if (direction < 0 || !addRowAtEnd) return false;
+      const body = table.tBodies.length ? table.tBodies[0] : table.createTBody();
+      const row = body.insertRow();
+      const columnCount = tableColumnCount(table);
+      for (let index = 0; index < columnCount; index += 1) {
+        row.insertCell().innerHTML = "<br>";
+      }
+      visualDirty = true;
+      emitChange();
+      focusTableCell(row.cells[0], false);
+      return true;
+    }
+
+    function caretAtCellBoundary(cell, atEnd) {
+      const selection = window.getSelection();
+      if (!selection || !selection.isCollapsed || !selection.rangeCount) return false;
+      const caret = selection.getRangeAt(0);
+      if (!cell.contains(caret.startContainer) && caret.startContainer !== cell) return false;
+      const range = document.createRange();
+      range.selectNodeContents(cell);
+      if (atEnd) {
+        range.setStart(caret.startContainer, caret.startOffset);
+      } else {
+        range.setEnd(caret.startContainer, caret.startOffset);
+      }
+      return range.toString().length === 0;
+    }
+
+    function currentVisualTableCell() {
+      const selection = window.getSelection();
+      if (!selection || !selection.anchorNode) return null;
+      const anchor = selection.anchorNode;
+      const element = anchor.nodeType === Node.ELEMENT_NODE
+        ? anchor
+        : anchor.parentElement;
+      const cell = element && element.closest("td, th");
+      return cell && visual.contains(cell) ? cell : null;
+    }
+
+    function moveVerticallyInTable(cell, direction) {
+      const table = cell.closest("table");
+      const row = cell.parentElement;
+      const targetRow = table.rows[row.rowIndex + direction];
+      if (targetRow && targetRow.cells.length) {
+        focusTableCell(
+          targetRow.cells[Math.min(cell.cellIndex, targetRow.cells.length - 1)],
+          false
+        );
+      }
+    }
+
+    function handleNativeVerticalArrow(direction) {
+      const cell = currentVisualTableCell();
+      if (cell) moveVerticallyInTable(cell, direction);
+    }
+
+    function handleTabKey(shift) {
+      if (mode === "source") {
+        if (shift) removeSourceTab();
+        else insertSourceTab();
+        return;
+      }
+      const cell = currentVisualTableCell();
+      if (cell) {
+        moveToTableCell(cell, shift ? -1 : 1, !shift);
+      } else if (shift) {
+        removeVisualTab();
+      } else {
+        insertVisualTab();
+      }
+    }
+
+    function handleNativeTab(shift) {
+      if (mode === "source" && document.activeElement === source) {
+        handleTabKey(shift);
+      } else if (
+        mode === "visual" &&
+        (document.activeElement === visual || visual.contains(document.activeElement))
+      ) {
+        handleTabKey(shift);
+      }
+    }
+
+    function navigateTableFromKeyboard(event) {
+      const cell = currentVisualTableCell();
+      if (!cell) return false;
+      const key = event.key.toLowerCase();
+      if (key === "tab") {
+        event.preventDefault();
+        handleTabKey(event.shiftKey);
+        return true;
+      }
+      if (key === "arrowup" || key === "arrowdown") {
+        event.preventDefault();
+        moveVerticallyInTable(cell, key === "arrowup" ? -1 : 1);
+        return true;
+      }
+      if (key === "arrowleft" && caretAtCellBoundary(cell, false)) {
+        event.preventDefault();
+        const previous = cell.previousElementSibling;
+        if (previous) focusTableCell(previous, true);
+        return true;
+      }
+      if (key === "arrowright" && caretAtCellBoundary(cell, true)) {
+        event.preventDefault();
+        const next = cell.nextElementSibling;
+        if (next) focusTableCell(next, false);
+        return true;
+      }
+      return false;
+    }
+
+    function resizeTargetAt(event) {
+      const cell = event.target.closest("th, td");
+      if (!cell || !visual.contains(cell)) return null;
+      const rect = cell.getBoundingClientRect();
+      const edgeDistance = 6;
+      let columnIndex = cell.cellIndex;
+      if (Math.abs(event.clientX - rect.right) <= edgeDistance) {
+        return {table: cell.closest("table"), columnIndex: columnIndex};
+      }
+      if (columnIndex > 0 && Math.abs(event.clientX - rect.left) <= edgeDistance) {
+        return {table: cell.closest("table"), columnIndex: columnIndex - 1};
+      }
+      return null;
+    }
+
+    function setColumnWidthsFromInput() {
+      if (!activeTableCell || !activeTableCell.isConnected) return;
+      const table = activeTableCell.closest("table");
+      const widths = readColumnWidths(table);
+      const columnIndex = activeTableCell.cellIndex;
+      const entered = window.prompt(
+        "Column width in pixels (48-1200)",
+        String(widths[columnIndex])
+      );
+      if (entered === null) return;
+      const width = Number(entered);
+      if (!Number.isFinite(width) || width < 48 || width > 1200) {
+        window.alert("Enter a width between 48 and 1200 pixels.");
+        return;
+      }
+      widths[columnIndex] = Math.round(width);
+      applyColumnWidths(table, widths);
+      saveTableWidthsFor(table, widths);
+      visualDirty = true;
+      emitChange();
+      focusTableCell(activeTableCell, false);
+    }
+
+    function insertVisualColumn(side) {
+      if (!activeTableCell || !activeTableCell.isConnected) return;
+      const table = activeTableCell.closest("table");
+      const index = tableIndex(table);
+      const columnIndex = activeTableCell.cellIndex + (side === "right" ? 1 : 0);
+      const widths = readColumnWidths(table);
+      Array.from(table.rows).forEach(function(row) {
+        const referenceCell = row.cells[Math.min(columnIndex, row.cells.length - 1)];
+        const newCell = document.createElement(
+          row.parentElement.tagName === "THEAD" ? "th" : "td"
+        );
+        if (newCell.tagName === "TH") {
+          newCell.textContent = "Column " + (columnIndex + 1);
+        } else {
+          newCell.innerHTML = "<br>";
+        }
+        if (referenceCell && referenceCell.style.textAlign) {
+          newCell.style.textAlign = referenceCell.style.textAlign;
+        }
+        row.insertBefore(newCell, row.cells[columnIndex] || null);
+      });
+      widths.splice(columnIndex, 0, 120);
+      applyColumnWidths(table, widths);
+      while (tableWidths.length <= index) tableWidths.push(null);
+      tableWidths[index] = widths;
+      queueTableWidthsSave();
+      activeTableCell = table.rows[0].cells[columnIndex];
+      visualDirty = true;
+      emitChange();
+      focusTableCell(activeTableCell, false);
+    }
+
+    function replaceSourceSelection(before, after) {
+      const start = source.selectionStart;
+      const end = source.selectionEnd;
+      const selected = source.value.slice(start, end);
+      source.setRangeText(before + selected + after, start, end, "select");
+      if (!selected) {
+        const cursor = start + before.length;
+        source.setSelectionRange(cursor, cursor);
+      }
+      source.focus();
+      emitChange();
+    }
+
+    function prefixSourceLines(prefix) {
+      const start = source.selectionStart;
+      const end = source.selectionEnd;
+      const lineStart = source.value.lastIndexOf("\n", start - 1) + 1;
+      const nextLineBreak = source.value.indexOf("\n", end);
+      const lineEnd = nextLineBreak < 0 ? source.value.length : nextLineBreak;
+      const selected = source.value.slice(lineStart, lineEnd);
+      const updated = selected.split("\n").map(function(line) {
+        return prefix + line;
+      }).join("\n");
+      source.setRangeText(
+        updated,
+        lineStart,
+        lineEnd,
+        start === end ? "end" : "select"
+      );
+      source.focus();
+      emitChange();
+    }
+
+    function applySourceCommand(command) {
+      const wrappers = {
+        bold: ["**", "**"],
+        italic: ["*", "*"],
+        strikeThrough: ["~~", "~~"]
+      };
+      if (wrappers[command]) {
+        replaceSourceSelection(wrappers[command][0], wrappers[command][1]);
+      } else if (command === "insertUnorderedList") {
+        prefixSourceLines("- ");
+      } else if (command === "insertOrderedList") {
+        prefixSourceLines("1. ");
+      }
+    }
+
+    function applyCommand(command, value) {
+      if (mode === "source") {
+        applySourceCommand(command);
+        return;
+      }
+      visual.focus();
+      document.execCommand(command, false, value || null);
+      visualDirty = true;
+      emitChange();
+    }
+
+    function applyBlock(block) {
+      if (mode === "source") {
+        if (block === "h1") prefixSourceLines("# ");
+        else if (block === "h2") prefixSourceLines("## ");
+        else if (block === "blockquote") prefixSourceLines("> ");
+        else if (block === "pre") replaceSourceSelection("```\n", "\n```");
+        return;
+      }
+      visual.focus();
+      document.execCommand("formatBlock", false, block);
+      visualDirty = true;
+      emitChange();
+    }
+
+    document.querySelectorAll("[data-command]").forEach(function(button) {
+      button.addEventListener("mousedown", function(event) {
+        event.preventDefault();
+        applyCommand(button.dataset.command);
+      });
+    });
+
+    document.querySelectorAll("[data-block]").forEach(function(button) {
+      button.addEventListener("mousedown", function(event) {
+        event.preventDefault();
+        applyBlock(button.dataset.block);
+      });
+    });
+
+    document.getElementById("link-button").addEventListener("mousedown", function(event) {
+      event.preventDefault();
+      const url = window.prompt("Enter a link URL");
+      if (!url) return;
+      if (mode === "source") {
+        const start = source.selectionStart;
+        const end = source.selectionEnd;
+        const label = source.value.slice(start, end) || "link";
+        const markdown = "[" + label + "](" + url + ")";
+        source.setRangeText(markdown, start, end, "select");
+        source.focus();
+        emitChange();
+      } else {
+        applyCommand("createLink", url);
+      }
+    });
+
+    tableButton.addEventListener("mousedown", saveTableSelection);
+    tableButton.addEventListener("click", function() {
+      tableWasInserted = false;
+      tableDialog.showModal();
+      tableRows.focus();
+    });
+    document.getElementById("cancel-table").addEventListener("click", function() {
+      tableDialog.close();
+    });
+    document.getElementById("insert-table").addEventListener("click", function() {
+      if (!tableRows.reportValidity() || !tableColumns.reportValidity()) return;
+      const rows = Number(tableRows.value);
+      const columns = Number(tableColumns.value);
+      tableWasInserted = true;
+      tableDialog.close();
+      if (mode === "source") {
+        insertMarkdownTable(rows, columns);
+      } else {
+        insertVisualTable(rows, columns);
+      }
+    });
+    tableDialog.addEventListener("close", function() {
+      if (!tableWasInserted) restoreTableSelection();
+    });
+
+    modeButton.addEventListener("click", toggleMode);
+    undoButton.addEventListener("click", function() {
+      requestHistoryMove(-1);
+    });
+    redoButton.addEventListener("click", function() {
+      requestHistoryMove(1);
+    });
+    visual.addEventListener("input", emitChange);
+    visual.addEventListener("input", function() {
+      visualDirty = true;
+    });
+    source.addEventListener("input", emitChange);
+    function handlePaste(event) {
+      if (!bridge || !event.clipboardData) return;
+      const text = event.clipboardData.getData("text/plain");
+      if (!text || (text.length <= 120 && !/[\r\n]/.test(text))) return;
+      bridge.autoTitleFromPaste(text, editorBodyIsEmpty());
+    }
+
+    visual.addEventListener("paste", handlePaste);
+    source.addEventListener("paste", handlePaste);
+    visual.addEventListener("click", function(event) {
+      const link = event.target.closest("a");
+      if (link && bridge) {
+        event.preventDefault();
+        bridge.openLink(link.getAttribute("href") || link.href);
+      }
+    });
+    visual.addEventListener("pointermove", function(event) {
+      if (resizeState) {
+        if (event.pointerId !== resizeState.pointerId) return;
+        const widths = resizeState.widths.slice();
+        widths[resizeState.columnIndex] = Math.max(
+          48,
+          Math.min(1200, Math.round(
+            resizeState.startWidth + event.clientX - resizeState.startX
+          ))
+        );
+        applyColumnWidths(resizeState.table, widths);
+        saveTableWidthsFor(resizeState.table, widths);
+        return;
+      }
+      visual.style.cursor = resizeTargetAt(event) ? "col-resize" : "";
+    });
+    visual.addEventListener("pointerdown", function(event) {
+      if (event.button !== 0) return;
+      const target = resizeTargetAt(event);
+      if (!target) return;
+      const widths = readColumnWidths(target.table);
+      event.preventDefault();
+      resizeState = {
+        pointerId: event.pointerId,
+        table: target.table,
+        columnIndex: target.columnIndex,
+        startX: event.clientX,
+        startWidth: widths[target.columnIndex],
+        widths: widths
+      };
+      visual.setPointerCapture(event.pointerId);
+    });
+    function finishColumnResize(event) {
+      if (!resizeState || event.pointerId !== resizeState.pointerId) return;
+      resizeState = null;
+      visual.style.cursor = "";
+      flushTableWidths();
+      visualDirty = true;
+      emitChange();
+    }
+    visual.addEventListener("pointerup", finishColumnResize);
+    visual.addEventListener("pointercancel", finishColumnResize);
+    visual.addEventListener("contextmenu", function(event) {
+      const cell = event.target.closest("th, td");
+      if (!cell || !visual.contains(cell)) return;
+      event.preventDefault();
+      activeTableCell = cell;
+      tableContextMenu.hidden = false;
+      tableContextMenu.style.left = Math.min(
+        event.clientX,
+        window.innerWidth - tableContextMenu.offsetWidth - 8
+      ) + "px";
+      tableContextMenu.style.top = Math.min(
+        event.clientY,
+        window.innerHeight - tableContextMenu.offsetHeight - 8
+      ) + "px";
+    });
+    document.addEventListener("mousedown", function(event) {
+      if (!tableContextMenu.contains(event.target)) {
+        tableContextMenu.hidden = true;
+      }
+    });
+    tableContextMenu.addEventListener("click", function(event) {
+      const action = event.target.closest("[data-table-action]");
+      if (!action) return;
+      tableContextMenu.hidden = true;
+      if (action.dataset.tableAction === "width") {
+        setColumnWidthsFromInput();
+      } else {
+        insertVisualColumn(action.dataset.tableAction === "insert-right" ? "right" : "left");
+      }
+    });
+    function handleEditorShortcut(event) {
+      const modifier = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
+      if (modifier && key === "tab") {
+        event.preventDefault();
+        bridge.focusTree();
+      } else if (key === "f2") {
+        event.preventDefault();
+        bridge.focusTitle();
+      } else if (mode === "visual" && navigateTableFromKeyboard(event)) {
+        return;
+      } else if (key === "tab") {
+        event.preventDefault();
+        handleTabKey(event.shiftKey);
+      } else if (modifier && key === "z") {
+        event.preventDefault();
+        requestHistoryMove(event.shiftKey ? 1 : -1);
+      } else if (modifier && key === "y") {
+        event.preventDefault();
+        requestHistoryMove(1);
+      } else if (modifier && key === "b") {
+        event.preventDefault();
+        applyCommand("bold");
+      } else if (modifier && key === "i") {
+        event.preventDefault();
+        applyCommand("italic");
+      }
+    }
+
+    visual.addEventListener("keydown", handleEditorShortcut);
+    source.addEventListener("keydown", handleEditorShortcut);
+    document.addEventListener("focusin", function() {
+      notifyEditorFocus();
+    });
+
+    function notifyEditorFocus() {
+      if (!bridge) return;
+      const activeElement = document.activeElement;
+      const target = activeElement === source
+        ? "source"
+        : activeElement === visual || visual.contains(activeElement)
+          ? "visual"
+          : "other";
+      bridge.editorFocusChanged(target);
+      notifyEditorSelection(true);
+    }
+
+    function notifyEditorSelection(force) {
+      if (!bridge) return;
+      const inTable = mode === "visual" &&
+        document.activeElement === visual &&
+        Boolean(currentVisualTableCell());
+      if (force || inTable !== editorSelectionInTable) {
+        editorSelectionInTable = inTable;
+        bridge.editorTableSelectionChanged(inTable);
+      }
+    }
+
+    document.addEventListener("selectionchange", function() {
+      notifyEditorSelection(false);
+    });
+
+    window.setDocument = setDocument;
+    window.focusActiveEditor = focusActiveEditor;
+    window.handleNativeTab = handleNativeTab;
+    window.handleNativeVerticalArrow = handleNativeVerticalArrow;
+  </script>
+</body>
+</html>
