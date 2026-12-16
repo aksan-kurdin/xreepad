@@ -236,6 +236,22 @@ def _format_elapsed_time(seconds: float) -> str:
     )
 
 
+def _format_elapsed_breakdown(
+    total_seconds: float | None,
+    extraction_seconds: float | None,
+    generation_seconds: float | None,
+) -> str:
+    if total_seconds is None:
+        return ""
+    result = f"Time taken: {_format_elapsed_time(total_seconds)}"
+    if extraction_seconds is None or generation_seconds is None:
+        return result
+    return (
+        f"{result} (extraction: {_format_elapsed_time(extraction_seconds)}; "
+        f"Ollama: {_format_elapsed_time(generation_seconds)})"
+    )
+
+
 def _extract_attachment_question_segments(
     attachment_sources: tuple[tuple[str, Path], ...],
     transcription_model: str = "base",
@@ -319,7 +335,12 @@ def _attachment_ai_controls(
     qa_result_markup = ""
     if qa_result is not None:
         elapsed_markup = (
-            f"Time taken: {_format_elapsed_time(qa_result.elapsed_seconds)}\n"
+            _format_elapsed_breakdown(
+                qa_result.elapsed_seconds,
+                qa_result.extraction_elapsed_seconds,
+                qa_result.generation_elapsed_seconds,
+            )
+            + "\n"
             if qa_result.elapsed_seconds is not None
             else ""
         )
@@ -839,6 +860,7 @@ class AttachmentAiWorker(QThread):
     question_ready = Signal(str, str, str, str, int, object)
     cross_question_ready = Signal(str, str, str, int, object)
     failed = Signal(str, str, str, str, str, str, int)
+    progress = Signal(str, str, str, str, int, str)
 
     def __init__(
         self,
@@ -870,6 +892,24 @@ class AttachmentAiWorker(QThread):
         self.transcription_language = transcription_language
         self.ocr_language = ocr_language
 
+    def _emit_progress(self, message: str) -> None:
+        self.progress.emit(
+            str(self.notebook_path),
+            self.note_id,
+            self.stored_name,
+            self.task,
+            self.note_generation,
+            message,
+        )
+
+    @staticmethod
+    def _extraction_status(path: Path) -> str:
+        if path.suffix.casefold() in MEDIA_ATTACHMENT_SUFFIXES:
+            return f"Transcribing {path.name} with Whisper..."
+        if path.suffix.casefold() == ".pdf":
+            return f"Extracting PDF text (OCR may be needed): {path.name}..."
+        return f"Extracting text from {path.name}..."
+
     def run(self) -> None:
         started_at = time.perf_counter()
         try:
@@ -877,37 +917,71 @@ class AttachmentAiWorker(QThread):
             if self.task == "summary":
                 if self.attachment_path is None:
                     raise ValueError("An attachment is required for a summary.")
+                extraction_started_at = time.perf_counter()
+                self._emit_progress(
+                    self._extraction_status(self.attachment_path)
+                )
                 segments = extract_attachment_text(
                     self.attachment_path,
                     transcription_model=self.transcription_model,
                     transcription_language=self.transcription_language,
                     ocr_language=self.ocr_language,
                 )
+                extraction_elapsed = (
+                    time.perf_counter() - extraction_started_at
+                )
+                self._emit_progress(
+                    f"Text ready in {_format_elapsed_time(extraction_elapsed)}; "
+                    "generating summary with Ollama..."
+                )
+                generation_started_at = time.perf_counter()
                 summary = summarize_attachment(segments, provider)
+                generation_elapsed = time.perf_counter() - generation_started_at
             elif self.task == "question":
                 if self.attachment_path is None or self.question is None:
                     raise ValueError("An attachment and question are required for Q&A.")
+                extraction_started_at = time.perf_counter()
+                self._emit_progress(
+                    self._extraction_status(self.attachment_path)
+                )
                 segments = extract_attachment_text(
                     self.attachment_path,
                     transcription_model=self.transcription_model,
                     transcription_language=self.transcription_language,
                     ocr_language=self.ocr_language,
                 )
+                extraction_elapsed = (
+                    time.perf_counter() - extraction_started_at
+                )
+                self._emit_progress(
+                    f"Text ready in {_format_elapsed_time(extraction_elapsed)}; "
+                    "generating answer with Ollama..."
+                )
+                generation_started_at = time.perf_counter()
                 answer = answer_attachment_question(
                     segments,
                     self.question,
                     provider,
                 )
+                generation_elapsed = time.perf_counter() - generation_started_at
             else:
                 if self.question is None or not self.attachment_sources:
                     raise ValueError(
                         "A question and at least one attachment are required for Q&A."
                     )
+                extraction_started_at = time.perf_counter()
+                self._emit_progress(
+                    f"Extracting text from {len(self.attachment_sources)} "
+                    "attachments (Whisper or OCR may be needed)..."
+                )
                 segments, warnings = _extract_attachment_question_segments(
                     self.attachment_sources,
                     self.transcription_model,
                     self.transcription_language,
                     self.ocr_language,
+                )
+                extraction_elapsed = (
+                    time.perf_counter() - extraction_started_at
                 )
                 if not segments:
                     detail = "\n".join(warnings)
@@ -915,12 +989,18 @@ class AttachmentAiWorker(QThread):
                         "No searchable text could be extracted from any "
                         f"attachment.\n{detail}"
                     )
+                self._emit_progress(
+                    f"Text ready in {_format_elapsed_time(extraction_elapsed)}; "
+                    "generating answer with Ollama..."
+                )
+                generation_started_at = time.perf_counter()
                 answer = answer_attachment_question(
                     segments,
                     self.question,
                     provider,
                     separate_sources=True,
                 )
+                generation_elapsed = time.perf_counter() - generation_started_at
                 if warnings:
                     answer = replace(answer, warnings=tuple(warnings))
         except (OSError, RuntimeError, ValueError) as error:
@@ -936,10 +1016,12 @@ class AttachmentAiWorker(QThread):
             return
         elapsed_seconds = time.perf_counter() - started_at
         if self.task == "summary":
-            summary = (
-                f"Time taken: {_format_elapsed_time(elapsed_seconds)}\n\n"
-                f"{summary}"
+            timing_summary = _format_elapsed_breakdown(
+                elapsed_seconds,
+                extraction_elapsed,
+                generation_elapsed,
             )
+            summary = f"{timing_summary}\n\n{summary}"
             self.summary_ready.emit(
                 str(self.notebook_path),
                 self.note_id,
@@ -948,7 +1030,12 @@ class AttachmentAiWorker(QThread):
                 summary,
             )
         elif self.task == "question":
-            answer = replace(answer, elapsed_seconds=elapsed_seconds)
+            answer = replace(
+                answer,
+                elapsed_seconds=elapsed_seconds,
+                extraction_elapsed_seconds=extraction_elapsed,
+                generation_elapsed_seconds=generation_elapsed,
+            )
             self.question_ready.emit(
                 str(self.notebook_path),
                 self.note_id,
@@ -958,7 +1045,12 @@ class AttachmentAiWorker(QThread):
                 answer,
             )
         else:
-            answer = replace(answer, elapsed_seconds=elapsed_seconds)
+            answer = replace(
+                answer,
+                elapsed_seconds=elapsed_seconds,
+                extraction_elapsed_seconds=extraction_elapsed,
+                generation_elapsed_seconds=generation_elapsed,
+            )
             self.cross_question_ready.emit(
                 str(self.notebook_path),
                 self.note_id,
@@ -3225,13 +3317,18 @@ class MainWindow(QMainWindow):
         worker.summary_ready.connect(self._attachment_summary_completed)
         worker.question_ready.connect(self._attachment_question_completed)
         worker.failed.connect(self._attachment_ai_failed)
+        worker.progress.connect(self._attachment_ai_progress)
         worker.finished.connect(
             lambda current_worker=worker: self._attachment_ai_worker_finished(
                 current_worker
             )
         )
-        self._set_attachment_summary_status(stored_name, "generating")
-        self.statusBar().showMessage(f"Generating summary for {path.name}...")
+        self._set_attachment_summary_status(
+            stored_name,
+            "generating",
+            "Preparing attachment text...",
+        )
+        self.statusBar().showMessage(f"Preparing summary for {path.name}...")
         worker.start()
 
     def _ask_attachment_question(
@@ -3341,13 +3438,20 @@ class MainWindow(QMainWindow):
         worker.summary_ready.connect(self._attachment_summary_completed)
         worker.question_ready.connect(self._attachment_question_completed)
         worker.failed.connect(self._attachment_ai_failed)
+        worker.progress.connect(self._attachment_ai_progress)
         worker.finished.connect(
             lambda current_worker=worker: self._attachment_ai_worker_finished(
                 current_worker
             )
         )
-        self._set_attachment_question_status(stored_name, "answering")
-        self.statusBar().showMessage(f"Answering question about {path.name}...")
+        self._set_attachment_question_status(
+            stored_name,
+            "answering",
+            "Preparing attachment text...",
+        )
+        self.statusBar().showMessage(
+            f"Preparing to answer a question about {path.name}..."
+        )
         worker.start()
 
     def _ask_across_note_attachments(self) -> None:
@@ -3441,13 +3545,14 @@ class MainWindow(QMainWindow):
             self._cross_attachment_question_completed
         )
         worker.failed.connect(self._attachment_ai_failed)
+        worker.progress.connect(self._attachment_ai_progress)
         worker.finished.connect(
             lambda current_worker=worker: self._attachment_ai_worker_finished(
                 current_worker
             )
         )
         self.statusBar().showMessage(
-            f"Searching {len(sources)} attachment(s) and generating an answer..."
+            f"Preparing to search {len(sources)} attachment(s)..."
         )
         worker.start()
 
@@ -3484,6 +3589,38 @@ class MainWindow(QMainWindow):
             + json.dumps(message)
             + ");"
         )
+
+    def _attachment_ai_progress(
+        self,
+        notebook_path: str,
+        note_id: str,
+        stored_name: str,
+        task: str,
+        note_generation: int,
+        message: str,
+    ) -> None:
+        if task == "summary":
+            if not self._is_active_summary_target(notebook_path, note_id):
+                return
+            self._set_attachment_summary_status(
+                stored_name,
+                "generating",
+                message,
+            )
+        else:
+            if not self._is_active_question_target(
+                notebook_path,
+                note_id,
+                note_generation,
+            ):
+                return
+            if task == "question":
+                self._set_attachment_question_status(
+                    stored_name,
+                    "answering",
+                    message,
+                )
+        self.statusBar().showMessage(message)
 
     def _attachment_summary_completed(
         self,
@@ -3574,7 +3711,12 @@ class MainWindow(QMainWindow):
             return
 
         elapsed_text = (
-            f"Time taken: {_format_elapsed_time(answer.elapsed_seconds)}\n\n"
+            _format_elapsed_breakdown(
+                answer.elapsed_seconds,
+                answer.extraction_elapsed_seconds,
+                answer.generation_elapsed_seconds,
+            )
+            + "\n\n"
             if answer.elapsed_seconds is not None
             else ""
         )

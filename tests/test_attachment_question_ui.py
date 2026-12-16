@@ -141,6 +141,8 @@ class AttachmentQuestionUiTests(unittest.TestCase):
                     found=True,
                     source_labels=("PDF page 2",),
                     elapsed_seconds=4.2,
+                    extraction_elapsed_seconds=1.4,
+                    generation_elapsed_seconds=2.8,
                 )
             },
         )
@@ -152,7 +154,8 @@ class AttachmentQuestionUiTests(unittest.TestCase):
         )
         self.assertIn(">Ask</button>", html)
         self.assertIn(
-            "Time taken: 4.2 seconds\n"
+            "Time taken: 4.2 seconds (extraction: 1.4 seconds; "
+            "Ollama: 2.8 seconds)\n"
             "Question: What is the &lt;topic&gt;?\n"
             "Answer: Use [PDF page 2] &lt;script&gt;unsafe&lt;/script&gt;",
             html,

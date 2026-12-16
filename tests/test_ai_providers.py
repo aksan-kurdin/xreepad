@@ -63,6 +63,7 @@ class OllamaProviderTests(unittest.TestCase):
                     {"role": "user", "content": "What does the report say?"},
                 ],
                 "stream": False,
+                "keep_alive": "10m",
             },
         )
 

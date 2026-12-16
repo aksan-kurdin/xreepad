@@ -58,10 +58,15 @@ class AttachmentQuestionWorkerTests(unittest.TestCase):
             0,
         )
         summary_ready = Mock()
+        progress = Mock()
         worker.summary_ready.connect(summary_ready)
+        worker.progress.connect(progress)
 
         with (
-            patch("xreepad.main.time.perf_counter", side_effect=[10.0, 12.34]),
+            patch(
+                "xreepad.main.time.perf_counter",
+                side_effect=[10.0, 10.0, 10.5, 10.5, 12.0, 12.34],
+            ),
             patch("xreepad.main.OllamaProvider"),
             patch(
                 "xreepad.main.extract_attachment_text",
@@ -72,8 +77,16 @@ class AttachmentQuestionWorkerTests(unittest.TestCase):
             worker.run()
 
         self.assertEqual(summary_ready.call_args.args[-1], (
-            "Time taken: 2.3 seconds\n\nVideo summary"
+            "Time taken: 2.3 seconds (extraction: 0.5 seconds; "
+            "Ollama: 1.5 seconds)\n\nVideo summary"
         ))
+        self.assertIn("Transcribing recording.mp4 with Whisper...", [
+            call.args[-1] for call in progress.call_args_list
+        ])
+        self.assertIn(
+            "Text ready in 0.5 seconds; generating summary with Ollama...",
+            [call.args[-1] for call in progress.call_args_list],
+        )
 
     def test_worker_attaches_elapsed_time_to_question_answer(self) -> None:
         worker = AttachmentAiWorker(
@@ -97,7 +110,10 @@ class AttachmentQuestionWorkerTests(unittest.TestCase):
         )
 
         with (
-            patch("xreepad.main.time.perf_counter", side_effect=[10.0, 12.5]),
+            patch(
+                "xreepad.main.time.perf_counter",
+                side_effect=[10.0, 10.0, 11.0, 11.0, 12.0, 12.5],
+            ),
             patch("xreepad.main.OllamaProvider"),
             patch(
                 "xreepad.main.extract_attachment_text",
@@ -108,6 +124,14 @@ class AttachmentQuestionWorkerTests(unittest.TestCase):
             worker.run()
 
         self.assertEqual(question_ready.call_args.args[-1].elapsed_seconds, 2.5)
+        self.assertEqual(
+            question_ready.call_args.args[-1].extraction_elapsed_seconds,
+            1.0,
+        )
+        self.assertEqual(
+            question_ready.call_args.args[-1].generation_elapsed_seconds,
+            1.0,
+        )
 
     def test_extracts_available_sources_and_reports_unreadable_or_empty_files(
         self,

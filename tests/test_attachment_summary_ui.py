@@ -9,6 +9,29 @@ from xreepad.storage import NotebookStore
 
 
 class AttachmentSummaryUiTests(unittest.TestCase):
+    def test_worker_progress_updates_attachment_and_window_status(self) -> None:
+        window = MainWindow.__new__(MainWindow)
+        window._is_active_summary_target = Mock(return_value=True)
+        window._set_attachment_summary_status = Mock()
+        window.statusBar = Mock(return_value=Mock())
+        message = "Text ready in 1.2 seconds; generating summary with Ollama..."
+
+        window._attachment_ai_progress(
+            "Notebook",
+            "note-id",
+            "recording.mp4",
+            "summary",
+            0,
+            message,
+        )
+
+        window._set_attachment_summary_status.assert_called_once_with(
+            "recording.mp4",
+            "generating",
+            message,
+        )
+        window.statusBar.return_value.showMessage.assert_called_once_with(message)
+
     def test_summary_completion_keeps_result_inline_without_a_message_box(
         self,
     ) -> None:

@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 
 _DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 _DEFAULT_REQUEST_TIMEOUT_SECONDS = 300
+_OLLAMA_KEEP_ALIVE = "10m"
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
@@ -77,6 +78,7 @@ class OllamaProvider:
                 "model": self.model,
                 "messages": messages,
                 "stream": False,
+                "keep_alive": _OLLAMA_KEEP_ALIVE,
             },
         )
         message = response.get("message")

@@ -30,6 +30,8 @@ class AttachmentQuestionAnswer:
     source_labels: tuple[str, ...]
     warnings: tuple[str, ...] = ()
     elapsed_seconds: float | None = None
+    extraction_elapsed_seconds: float | None = None
+    generation_elapsed_seconds: float | None = None
 
 
 class AttachmentQuestionError(ValueError):
