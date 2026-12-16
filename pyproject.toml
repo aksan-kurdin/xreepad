@@ -13,6 +13,9 @@ dependencies = [
     "markdownify>=0.14",
 ]
 
+[project.optional-dependencies]
+transcription = ["faster-whisper>=1.1,<2", "av<19"]
+
 [project.scripts]
 xreepad = "xreepad.main:main"
 

@@ -142,7 +142,7 @@
     #visual .video-attachment {
       display: inline-flex;
       flex-direction: column;
-      align-items: flex-start;
+      align-items: stretch;
       max-width: 100%;
       margin: 4px 0;
       border: 1px solid #d0d7de;
@@ -245,6 +245,104 @@
 
     #visual .attachment-actions {
       padding: 8px;
+    }
+
+    #visual .attachment-summary-generate {
+      display: block;
+      margin: 0 8px 8px;
+      padding: 6px 10px;
+      border: 1px solid #d0d7de;
+      border-radius: 5px;
+      background: #ffffff;
+      color: #0969da;
+      cursor: pointer;
+      font-size: 13px;
+    }
+
+    #visual .attachment-summary-generate:disabled {
+      cursor: default;
+      opacity: 0.6;
+    }
+
+    #visual .attachment-summary-status {
+      display: block;
+      margin: 0 8px 8px;
+      color: #cf222e;
+      font-size: 12px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    #visual .attachment-summary-box {
+      display: block;
+      margin: 0 8px 8px;
+      padding: 8px 10px;
+      border: 1px solid #d8dee4;
+      border-radius: 5px;
+      background: #ffffff;
+      color: #24292f;
+      font-size: 14px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    #visual .attachment-summary-box::before {
+      display: block;
+      margin-bottom: 4px;
+      color: #57606a;
+      content: "Summary";
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    #visual .attachment-qa-panel {
+      display: block;
+      margin: 0 8px 8px;
+    }
+
+    #visual .attachment-qa-input {
+      box-sizing: border-box;
+      display: block;
+      width: 100%;
+      min-height: 64px;
+      padding: 7px 8px;
+      border: 1px solid #d0d7de;
+      border-radius: 5px;
+      background: #ffffff;
+      color: inherit;
+      font: inherit;
+      resize: vertical;
+    }
+
+    #visual .attachment-qa-ask {
+      margin-top: 6px;
+      padding: 6px 10px;
+      color: #0969da;
+      font-size: 13px;
+    }
+
+    #visual .attachment-qa-status {
+      display: block;
+      margin-top: 6px;
+      color: #cf222e;
+      font-size: 12px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    #visual .attachment-qa-result {
+      display: block;
+      margin-top: 8px;
+      padding: 8px 10px;
+      border: 1px solid #d8dee4;
+      border-radius: 5px;
+      background: #ffffff;
+      color: #24292f;
+      font-size: 14px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
     }
 
     #visual .video-screen {
@@ -393,6 +491,16 @@
     .spacer {
       flex: 1;
     }
+
+    #attachment-drop-caret {
+      position: fixed;
+      z-index: 10;
+      display: none;
+      width: 2px;
+      background: #0969da;
+      box-shadow: 0 0 2px #ffffff;
+      pointer-events: none;
+    }
   </style>
 </head>
 <body>
@@ -410,6 +518,8 @@
     <button type="button" data-command="insertUnorderedList" title="Bulleted list">• List</button>
     <button type="button" data-command="insertOrderedList" title="Numbered list">1. List</button>
     <button type="button" data-block="pre" title="Code block">&lt;/&gt;</button>
+    <button type="button" id="horizontal-rule-button"
+      title="Insert horizontal rule" aria-label="Insert horizontal rule">―</button>
     <button type="button" id="table-button" title="Insert a Markdown table">Table</button>
     <button type="button" id="link-button" title="Insert link">Link</button>
     <span class="spacer"></span>
@@ -470,7 +580,12 @@
     const historyLimit = 100;
     let savedSourceSelection = null;
     let savedVisualSelection = null;
+    let lastVisualSelection = null;
     let tableWasInserted = false;
+    const attachmentDropCaret = document.createElement("div");
+    attachmentDropCaret.id = "attachment-drop-caret";
+    attachmentDropCaret.setAttribute("aria-hidden", "true");
+    document.body.appendChild(attachmentDropCaret);
 
     function forgetActiveVideo() {
       if (videoOverlayTimer !== null) {
@@ -538,6 +653,7 @@
     function setDocument(markdown, html, metadata, noteId, previousMarkdown) {
       stopVideoPreview();
       flushTableWidths();
+      lastVisualSelection = null;
       if (historyTimer !== null) {
         clearTimeout(historyTimer);
         historyTimer = null;
@@ -623,6 +739,37 @@
       return range;
     }
 
+    function updateAttachmentDropCaret(point) {
+      const range = attachmentDropRange(point);
+      if (!range) {
+        attachmentDropCaret.style.display = "none";
+        return false;
+      }
+
+      const selection = window.getSelection();
+      if (!selection) return false;
+      visual.focus({preventScroll: true});
+      selection.removeAllRanges();
+      selection.addRange(range);
+
+      const x = Number(point[0]);
+      const y = Number(point[1]);
+      const rect = range.getBoundingClientRect();
+      const lineHeight = parseFloat(getComputedStyle(visual).lineHeight) || 24;
+      const height = rect.height || lineHeight;
+      attachmentDropCaret.style.left = `${rect.height ? rect.left : x}px`;
+      attachmentDropCaret.style.top = `${
+        rect.height ? rect.top : y - height / 2
+      }px`;
+      attachmentDropCaret.style.height = `${height}px`;
+      attachmentDropCaret.style.display = "block";
+      return true;
+    }
+
+    function clearAttachmentDropCaret() {
+      attachmentDropCaret.style.display = "none";
+    }
+
     function insertDroppedAttachments(point, attachments) {
       const range = attachmentDropRange(point);
       if (!range || !Array.isArray(attachments) || !attachments.length) {
@@ -646,6 +793,174 @@
       scheduleVideoOverlayGeometry();
       scheduleInlinePdfPreviewGeometry();
       return true;
+    }
+
+    function createSelectionMarkers() {
+      let token = "XREEPADCARET" + Math.random().toString(36).slice(2);
+      while (source.value.includes(token) || visual.innerHTML.includes(token)) {
+        token += "X";
+      }
+      return {
+        start: token + "START",
+        end: token + "END"
+      };
+    }
+
+    function getNodePath(root, node) {
+      const path = [];
+      while (node !== root) {
+        const parent = node.parentNode;
+        if (!parent) return null;
+        path.unshift(Array.prototype.indexOf.call(parent.childNodes, node));
+        node = parent;
+      }
+      return path;
+    }
+
+    function getNodeAtPath(root, path) {
+      let node = root;
+      for (const index of path) {
+        if (!node.childNodes[index]) return null;
+        node = node.childNodes[index];
+      }
+      return node;
+    }
+
+    function captureVisualSelection() {
+      const selection = window.getSelection();
+      if (!selection || !selection.rangeCount) return;
+      const range = selection.getRangeAt(0);
+      if (
+        (range.startContainer === visual || visual.contains(range.startContainer)) &&
+        (range.endContainer === visual || visual.contains(range.endContainer))
+      ) {
+        lastVisualSelection = range.cloneRange();
+      }
+    }
+
+    function insertSelectionMarker(root, path, offset, marker) {
+      const node = getNodeAtPath(root, path);
+      if (!node) return false;
+      const length = node.nodeType === Node.TEXT_NODE
+        ? node.textContent.length
+        : node.childNodes.length;
+      if (offset < 0 || offset > length) return false;
+      const range = document.createRange();
+      range.setStart(node, offset);
+      range.collapse(true);
+      range.insertNode(document.createTextNode(marker));
+      return true;
+    }
+
+    function markedVisualHtml(markers) {
+      const selection = window.getSelection();
+      const isInsideVisual = function(node) {
+        return node === visual || visual.contains(node);
+      };
+      let range = selection && selection.rangeCount
+        ? selection.getRangeAt(0)
+        : null;
+      if (
+        !range ||
+        !isInsideVisual(range.startContainer) ||
+        !isInsideVisual(range.endContainer)
+      ) {
+        range = lastVisualSelection;
+      }
+      if (!range) return null;
+
+      const startPath = getNodePath(visual, range.startContainer);
+      const endPath = getNodePath(visual, range.endContainer);
+      if (!startPath || !endPath) return null;
+      const clone = visual.cloneNode(true);
+      if (
+        !insertSelectionMarker(
+          clone,
+          endPath,
+          range.endOffset,
+          markers.end
+        ) ||
+        !insertSelectionMarker(
+          clone,
+          startPath,
+          range.startOffset,
+          markers.start
+        )
+      ) {
+        return null;
+      }
+      return clone.innerHTML;
+    }
+
+    function removeMarkdownSelectionMarkers(markdown, markers) {
+      const start = markdown.indexOf(markers.start);
+      const end = start < 0
+        ? -1
+        : markdown.indexOf(markers.end, start + markers.start.length);
+      const cleanMarkdown = markdown
+        .split(markers.start).join("")
+        .split(markers.end).join("");
+      if (start < 0 || end < 0) {
+        return {markdown: cleanMarkdown, selection: null};
+      }
+      return {
+        markdown: cleanMarkdown,
+        selection: {
+          start,
+          end: end - markers.start.length
+        }
+      };
+    }
+
+    function removeSelectionMarkerFromVisual(root, marker) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode();
+      while (node) {
+        const offset = node.data.indexOf(marker);
+        if (offset >= 0) {
+          node.data = node.data.slice(0, offset) +
+            node.data.slice(offset + marker.length);
+          return {node, offset};
+        }
+        node = walker.nextNode();
+      }
+      for (const element of root.querySelectorAll("*")) {
+        for (const attribute of Array.from(element.attributes)) {
+          if (attribute.value.includes(marker)) {
+            element.setAttribute(
+              attribute.name,
+              attribute.value.replace(marker, "")
+            );
+            return null;
+          }
+        }
+      }
+      return null;
+    }
+
+    function removeVisualSelectionMarkers(markers) {
+      const start = removeSelectionMarkerFromVisual(visual, markers.start);
+      const end = removeSelectionMarkerFromVisual(visual, markers.end);
+      if (!start || !end) return null;
+      return {start, end};
+    }
+
+    function restoreVisualSelection(position) {
+      if (!position) return;
+      const range = document.createRange();
+      range.setStart(
+        position.start.node,
+        Math.min(position.start.offset, position.start.node.data.length)
+      );
+      range.setEnd(
+        position.end.node,
+        Math.min(position.end.offset, position.end.node.data.length)
+      );
+      const selection = window.getSelection();
+      if (!selection) return;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      captureVisualSelection();
     }
 
     function setMode(nextMode) {
@@ -864,25 +1179,49 @@
     function switchMode(nextMode) {
       if (nextMode === mode) return;
       if (nextMode === "source") {
+        const markers = createSelectionMarkers();
+        const markedHtml = markedVisualHtml(markers);
+        const hasVisualChanges = visualDirty;
         const switchToSource = function(markdown) {
+          const converted = removeMarkdownSelectionMarkers(markdown, markers);
+          const nextMarkdown = hasVisualChanges
+            ? converted.markdown
+            : source.value;
           suppressChanges = true;
-          source.value = markdown;
+          source.value = nextMarkdown;
           suppressChanges = false;
           setMode("source");
+          if (converted.selection) {
+            const start = Math.min(
+              converted.selection.start,
+              source.value.length
+            );
+            const end = Math.min(
+              converted.selection.end,
+              source.value.length
+            );
+            source.setSelectionRange(start, Math.max(start, end));
+          }
         };
-        if (visualDirty) {
-          bridge.htmlToMarkdown(visual.innerHTML, switchToSource);
-        } else {
-          switchToSource(source.value);
-        }
+        bridge.htmlToMarkdown(markedHtml || visual.innerHTML, switchToSource);
       } else {
-        bridge.markdownToHtml(source.value, function(html) {
+        const markers = createSelectionMarkers();
+        const start = source.selectionStart;
+        const end = source.selectionEnd;
+        const markedMarkdown = source.value.slice(0, start) +
+          markers.start +
+          source.value.slice(start, end) +
+          markers.end +
+          source.value.slice(end);
+        bridge.markdownToHtml(markedMarkdown, function(html) {
           suppressChanges = true;
           visual.innerHTML = html;
+          const selectionPosition = removeVisualSelectionMarkers(markers);
           applySavedTableWidths();
           visualDirty = false;
           suppressChanges = false;
           setMode("visual");
+          restoreVisualSelection(selectionPosition);
         });
       }
     }
@@ -1184,6 +1523,7 @@
     }
 
     function handleNativeTab(shift) {
+      if (document.activeElement.closest(".attachment-qa-input")) return;
       if (mode === "source" && document.activeElement === source) {
         handleTabKey(shift);
       } else if (
@@ -1366,6 +1706,31 @@
       emitChange();
     }
 
+    function insertHorizontalRule() {
+      if (mode === "source") {
+        const start = source.selectionStart;
+        const end = source.selectionEnd;
+        const before = source.value.slice(0, start);
+        const after = source.value.slice(end);
+        let prefix = "";
+        if (before && !before.endsWith("\n\n")) {
+          prefix = before.endsWith("\n") ? "\n" : "\n\n";
+        }
+        let suffix = "";
+        if (after && !after.startsWith("\n\n")) {
+          suffix = after.startsWith("\n") ? "\n" : "\n\n";
+        }
+        source.setRangeText(prefix + "---" + suffix, start, end, "end");
+        source.focus();
+        emitChange();
+        return;
+      }
+      visual.focus();
+      document.execCommand("insertHorizontalRule", false, null);
+      visualDirty = true;
+      emitChange();
+    }
+
     document.querySelectorAll("[data-command]").forEach(function(button) {
       button.addEventListener("mousedown", function(event) {
         event.preventDefault();
@@ -1379,6 +1744,12 @@
         applyBlock(button.dataset.block);
       });
     });
+
+    document.getElementById("horizontal-rule-button")
+      .addEventListener("mousedown", function(event) {
+        event.preventDefault();
+        insertHorizontalRule();
+      });
 
     function insertEditorLink() {
       const url = window.prompt("Enter a link URL");
@@ -1440,12 +1811,17 @@
     redoButton.addEventListener("click", function() {
       requestHistoryMove(1);
     });
-    visual.addEventListener("input", emitChange);
-    visual.addEventListener("input", function() {
+    visual.addEventListener("input", function(event) {
+      if (event.target.closest(".attachment-qa-input")) return;
+      emitChange();
+    });
+    visual.addEventListener("input", function(event) {
+      if (event.target.closest(".attachment-qa-input")) return;
       visualDirty = true;
     });
     source.addEventListener("input", emitChange);
     function handlePaste(event) {
+      if (event.target.closest(".attachment-qa-input")) return;
       if (!bridge || !event.clipboardData) return;
       const text = event.clipboardData.getData("text/plain");
       if (!text || (text.length <= 120 && !/[\r\n]/.test(text))) return;
@@ -1479,6 +1855,45 @@
     document.addEventListener("scroll", scheduleInlinePdfPreviewGeometry, true);
     window.addEventListener("resize", scheduleInlinePdfPreviewGeometry);
     visual.addEventListener("input", scheduleInlinePdfPreviewGeometry);
+
+    visual.addEventListener("click", function(event) {
+      const button = event.target.closest("button.attachment-summary-generate");
+      if (!button || !bridge) return;
+      const attachmentPath = button.dataset.attachmentPath || "";
+      const prefix = "attachments/";
+      if (!attachmentPath.startsWith(prefix)) return;
+      event.preventDefault();
+      const attachment = button.closest(
+        ".document-attachment, .video-attachment"
+      );
+      const summary = attachment
+        ? attachment.querySelector(".attachment-summary-box")
+        : null;
+      if (summary) summary.remove();
+      bridge.generateAttachmentSummary(attachmentPath.slice(prefix.length));
+    });
+
+    visual.addEventListener("click", function(event) {
+      const button = event.target.closest("button.attachment-qa-ask");
+      if (!button || !bridge) return;
+      const attachmentPath = button.dataset.attachmentPath || "";
+      const prefix = "attachments/";
+      if (!attachmentPath.startsWith(prefix)) return;
+      const attachment = button.closest(
+        ".document-attachment, .video-attachment"
+      );
+      const questionInput = attachment
+        ? attachment.querySelector(".attachment-qa-input")
+        : null;
+      if (!questionInput) return;
+      event.preventDefault();
+      const result = attachment.querySelector(".attachment-qa-result");
+      if (result) result.remove();
+      bridge.askAttachmentQuestion(
+        attachmentPath.slice(prefix.length),
+        questionInput.value
+      );
+    });
 
     function isAttachmentIconClick(link, event) {
       const line = link.getClientRects()[0];
@@ -1584,6 +1999,7 @@
       }
     });
     function handleEditorShortcut(event) {
+      if (event.target.closest(".attachment-qa-input")) return;
       const modifier = event.ctrlKey || event.metaKey;
       const key = event.key.toLowerCase();
       if (modifier && key === "tab") {
@@ -1621,6 +2037,11 @@
     function notifyEditorFocus() {
       if (!bridge) return;
       const activeElement = document.activeElement;
+      if (activeElement.closest(".attachment-qa-input")) {
+        bridge.editorFocusChanged("other");
+        notifyEditorSelection(true);
+        return;
+      }
       const target = activeElement === source
         ? "source"
         : activeElement === visual || visual.contains(activeElement)
@@ -1642,6 +2063,7 @@
     }
 
     document.addEventListener("selectionchange", function() {
+      if (mode === "visual") captureVisualSelection();
       notifyEditorSelection(false);
     });
 
@@ -1649,7 +2071,53 @@
     window.canInsertAttachmentsAt = function(point) {
       return attachmentDropRange(point) !== null;
     };
+    window.updateAttachmentDropCaret = updateAttachmentDropCaret;
+    window.clearAttachmentDropCaret = clearAttachmentDropCaret;
     window.insertDroppedAttachments = insertDroppedAttachments;
+    window.setAttachmentSummaryStatus = function(storedName, status, message) {
+      const attachmentPath = `attachments/${storedName}`;
+      visual.querySelectorAll("button.attachment-summary-generate")
+        .forEach(function(button) {
+          if (button.dataset.attachmentPath !== attachmentPath) return;
+          const attachment = button.closest(
+            ".document-attachment, .video-attachment"
+          );
+          if (!attachment) return;
+          const statusElement = attachment.querySelector(
+            ".attachment-summary-status"
+          );
+          button.disabled = status === "generating";
+          button.textContent = status === "generating"
+            ? "Generating..."
+            : button.dataset.hasSummary === "true"
+              ? "Regenerate summary"
+              : "Generate summary";
+          if (statusElement) {
+            statusElement.textContent = message || "";
+            statusElement.hidden = !message;
+          }
+        });
+    };
+    window.setAttachmentQuestionStatus = function(storedName, status, message) {
+        const attachmentPath = `attachments/${storedName}`;
+        visual.querySelectorAll("button.attachment-qa-ask")
+          .forEach(function(button) {
+            if (button.dataset.attachmentPath !== attachmentPath) return;
+            const attachment = button.closest(
+              ".document-attachment, .video-attachment"
+            );
+            if (!attachment) return;
+            const statusElement = attachment.querySelector(
+              ".attachment-qa-status"
+            );
+            button.disabled = status === "answering";
+            button.textContent = status === "answering" ? "Answering..." : "Ask";
+            if (statusElement) {
+              statusElement.textContent = message || "";
+              statusElement.hidden = !message;
+            }
+          });
+    };
     window.hideVideoOverlay = forgetActiveVideo;
     window.forgetNoteHistory = function(noteIds) {
       noteIds.forEach(function(noteId) {

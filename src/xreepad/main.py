@@ -9,18 +9,24 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import zipfile
+from dataclasses import replace
 from html import escape, unescape
+from importlib import import_module
 from pathlib import Path
+from typing import Literal
 from urllib.parse import unquote, urlparse
 
 from PySide6.QtCore import (
     QEvent,
     QObject,
+    QPoint,
     QSettings,
     QSize,
     QStandardPaths,
     Qt,
+    QThread,
     Signal,
     QTimer,
     QUrl,
@@ -30,6 +36,7 @@ from PySide6.QtGui import (
     QAction,
     QDesktopServices,
     QDragEnterEvent,
+    QDragLeaveEvent,
     QDragMoveEvent,
     QDropEvent,
     QIcon,
@@ -43,9 +50,11 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QInputDialog,
     QHBoxLayout,
     QLabel,
@@ -53,6 +62,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSlider,
@@ -69,6 +79,19 @@ from PySide6.QtWidgets import (
 from markdown_it import MarkdownIt
 from markdownify import MarkdownConverter
 
+from xreepad.ai_providers import LocalModelProviderError, OllamaProvider
+from xreepad.attachment_question import (
+    AttachmentQuestionAnswer,
+    answer_attachment_question,
+)
+from xreepad.attachment_summary import summarize_attachment
+from xreepad.attachment_text import (
+    AttachmentTextExtractionError,
+    AttachmentTextSegment,
+    MEDIA_ATTACHMENT_SUFFIXES,
+    available_tesseract_languages,
+    extract_attachment_text,
+)
 from xreepad.storage import (
     ATTACHMENTS_DIRECTORY,
     DATABASE_NAME,
@@ -93,11 +116,24 @@ _VIDEO_ATTACHMENT_LINK_PATTERN = re.compile(
     re.DOTALL,
 )
 _VIDEO_ATTACHMENT_HTML_PATTERN = re.compile(
-    r'<span class="video-attachment" contenteditable="false" '
+    r'<span class="video-attachment(?: video-playing)?" contenteditable="false" '
     r'data-attachment-path="(attachments/[A-Za-z0-9][A-Za-z0-9._-]*)" '
     r'data-markdown-label="([^"]*)">.*?'
     r'<a class="video-external-open" href="\1">Open with system app</a>'
-    r'</span></span>',
+    r'</span>'
+    r'<button class="attachment-summary-generate" '
+    r'data-attachment-path="\1" data-has-summary="(?:true|false)" '
+    r'type="button">(?:Generate summary|Regenerate summary|Generating\.\.\.)'
+    r'</button>'
+    r'<span class="attachment-summary-status"(?: hidden)?>(.*?)</span>'
+    r'(?:<span class="attachment-summary-box">.*?</span>)?'
+    r'<span class="attachment-qa-panel">'
+    r'<textarea class="attachment-qa-input" '
+    r'placeholder="Ask about this attachment..."></textarea>'
+    r'<button class="attachment-qa-ask" '
+    r'data-attachment-path="\1" type="button">(?:Ask|Answering\.\.\.)</button>'
+    r'<span class="attachment-qa-status"(?: hidden)?>(.*?)</span>'
+    r'(?:<span class="attachment-qa-result">.*?</span>)?</span></span>',
     re.DOTALL,
 )
 _DOCUMENT_ATTACHMENT_HTML_PATTERN = re.compile(
@@ -106,7 +142,20 @@ _DOCUMENT_ATTACHMENT_HTML_PATTERN = re.compile(
     r'data-attachment-path="(attachments/[A-Za-z0-9][A-Za-z0-9._-]*)" '
     r'data-markdown-label="([^"]*)">.*?'
     r'<a class="attachment-external-open" href="\1">Open with system app</a>'
-    r'</span></span>',
+    r'</span>'
+    r'<button class="attachment-summary-generate" '
+    r'data-attachment-path="\1" data-has-summary="(?:true|false)" '
+    r'type="button">(?:Generate summary|Regenerate summary|Generating\.\.\.)'
+    r'</button>'
+    r'<span class="attachment-summary-status"(?: hidden)?>(.*?)</span>'
+    r'(?:<span class="attachment-summary-box">.*?</span>)?'
+    r'<span class="attachment-qa-panel">'
+    r'<textarea class="attachment-qa-input" '
+    r'placeholder="Ask about this attachment..."></textarea>'
+    r'<button class="attachment-qa-ask" '
+    r'data-attachment-path="\1" type="button">(?:Ask|Answering\.\.\.)</button>'
+    r'<span class="attachment-qa-status"(?: hidden)?>(.*?)</span>'
+    r'(?:<span class="attachment-qa-result">.*?</span>)?</span></span>',
     re.DOTALL,
 )
 _ATTACHMENT_CARET_SLOT_PATTERN = re.compile(
@@ -134,18 +183,107 @@ _VIDEO_MIME_TYPES = {
     ".ogg": "video/ogg",
 }
 _DOCUMENT_PREVIEW_SUFFIXES = {".pdf", ".txt", ".csv", ".md", ".markdown"}
+_AI_ATTACHMENT_SUFFIXES = _DOCUMENT_PREVIEW_SUFFIXES | MEDIA_ATTACHMENT_SUFFIXES
+_TRANSCRIPTION_MODEL_SIZES = ("tiny", "base", "small", "medium", "large-v3")
+_WHISPER_LANGUAGE_LABELS = {
+    "en": "English",
+    "id": "Indonesian",
+}
 _INLINE_TEXT_LIMIT = 50_000
 _INLINE_CSV_ROW_LIMIT = 100
 _PDF_PREVIEW_IDS = itertools.count()
 
 
-def _markdown_to_html(markdown: str) -> str:
+def _whisper_language_options() -> tuple[tuple[str, str], ...]:
+    try:
+        tokenizer = import_module("faster_whisper.tokenizer")
+    except ImportError:
+        language_codes = ("en", "id")
+    else:
+        language_codes = getattr(tokenizer, "_LANGUAGE_CODES", ("en", "id"))
+    options = [("auto", "Auto-detect")]
+    options.extend(
+        (
+            language,
+            f"{_WHISPER_LANGUAGE_LABELS[language]} ({language})"
+            if language in _WHISPER_LANGUAGE_LABELS
+            else language,
+        )
+        for language in language_codes
+    )
+    return tuple(options)
+
+
+def _format_elapsed_time(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f} seconds"
+    minutes, remaining_seconds = divmod(seconds, 60)
+    if minutes < 60:
+        minute_count = int(minutes)
+        minute_unit = "minute" if minute_count == 1 else "minutes"
+        return (
+            f"{minute_count} {minute_unit} "
+            f"{remaining_seconds:.1f} seconds"
+        )
+    hours, remaining_minutes = divmod(minutes, 60)
+    hour_count = int(hours)
+    hour_unit = "hour" if hour_count == 1 else "hours"
+    minute_count = int(remaining_minutes)
+    minute_unit = "minute" if minute_count == 1 else "minutes"
+    return (
+        f"{hour_count} {hour_unit} {minute_count} {minute_unit} "
+        f"{remaining_seconds:.1f} seconds"
+    )
+
+
+def _extract_attachment_question_segments(
+    attachment_sources: tuple[tuple[str, Path], ...],
+    transcription_model: str = "base",
+    transcription_language: str | None = None,
+    ocr_language: str | None = None,
+) -> tuple[list[AttachmentTextSegment], tuple[str, ...]]:
+    segments: list[AttachmentTextSegment] = []
+    warnings = []
+    for source_name, path in attachment_sources:
+        try:
+            extracted_segments = extract_attachment_text(
+                path,
+                transcription_model=transcription_model,
+                transcription_language=transcription_language,
+                ocr_language=ocr_language,
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            warnings.append(f"{source_name}: {error}")
+            continue
+        if not extracted_segments:
+            warnings.append(f"{source_name}: No extractable text was found.")
+            continue
+        segments.extend(
+            replace(segment, source_name=source_name)
+            for segment in extracted_segments
+        )
+    return segments, tuple(warnings)
+
+
+def _markdown_to_html(
+    markdown: str,
+    attachment_summaries: dict[str, str] | None = None,
+    attachment_qa_results: dict[str, AttachmentQuestionAnswer] | None = None,
+) -> str:
     marker = "XREEPADLITERALTABMARKER"
     while marker in markdown:
         marker += "X"
     html = MARKDOWN.render(markdown.replace("\t", marker))
     html = html.replace(marker, '<span class="tab-character">\t</span>')
-    return _render_document_attachments(_render_video_attachments(html))
+    return _render_document_attachments(
+        _render_video_attachments(
+            html,
+            attachment_summaries,
+            attachment_qa_results,
+        ),
+        attachment_summaries,
+        attachment_qa_results,
+    )
 
 
 def _attachment_markdown(
@@ -158,7 +296,66 @@ def _attachment_markdown(
     return f"[{escaped_name}]({relative_path})"
 
 
-def _render_video_attachments(html: str) -> str:
+def _attachment_ai_controls(
+    filename: str,
+    source: str,
+    attachment_summaries: dict[str, str],
+    attachment_qa_results: dict[str, AttachmentQuestionAnswer],
+) -> str:
+    summary = attachment_summaries.get(filename)
+    if summary is not None and not isinstance(summary, str):
+        raise ValueError(f"Attachment summary for {filename} must be text.")
+    has_summary = bool(summary)
+    summary_markup = (
+        f'<span class="attachment-summary-box">{escape(summary)}</span>'
+        if summary
+        else ""
+    )
+    qa_result = attachment_qa_results.get(filename)
+    if qa_result is not None and not isinstance(
+        qa_result, AttachmentQuestionAnswer
+    ):
+        raise ValueError(f"Attachment Q&A result for {filename} is invalid.")
+    qa_result_markup = ""
+    if qa_result is not None:
+        elapsed_markup = (
+            f"Time taken: {_format_elapsed_time(qa_result.elapsed_seconds)}\n"
+            if qa_result.elapsed_seconds is not None
+            else ""
+        )
+        qa_result_markup += (
+            '<span class="attachment-qa-result">'
+            f"{elapsed_markup}"
+            f"Question: {escape(qa_result.question)}\n"
+            f"Answer: {escape(qa_result.answer)}"
+            "</span>"
+        )
+    return (
+        f'<button class="attachment-summary-generate" '
+        f'data-attachment-path="{source}" '
+        f'data-has-summary="{str(has_summary).lower()}" type="button">'
+        f'{"Regenerate" if has_summary else "Generate"} summary'
+        "</button>"
+        '<span class="attachment-summary-status" hidden></span>'
+        f"{summary_markup}"
+        '<span class="attachment-qa-panel">'
+        '<textarea class="attachment-qa-input" '
+        'placeholder="Ask about this attachment..."></textarea>'
+        f'<button class="attachment-qa-ask" '
+        f'data-attachment-path="{source}" type="button">Ask</button>'
+        '<span class="attachment-qa-status" hidden></span>'
+        f"{qa_result_markup}</span>"
+    )
+
+
+def _render_video_attachments(
+    html: str,
+    attachment_summaries: dict[str, str] | None = None,
+    attachment_qa_results: dict[str, AttachmentQuestionAnswer] | None = None,
+) -> str:
+    attachment_summaries = attachment_summaries or {}
+    attachment_qa_results = attachment_qa_results or {}
+
     def replace_link(match: re.Match[str]) -> str:
         filename = match.group(1)
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", filename):
@@ -168,9 +365,15 @@ def _render_video_attachments(html: str) -> str:
             return match.group(0)
         source = f"{ATTACHMENTS_DIRECTORY}/{filename}"
         markdown_label = escape(match.group(2), quote=True)
+        ai_controls = _attachment_ai_controls(
+            filename,
+            source,
+            attachment_summaries,
+            attachment_qa_results,
+        )
         return (
             '<span class="video-caret-slot" contenteditable="true">&#8203;</span>'
-            f'<span class="video-attachment" contenteditable="false" '
+            '<span class="video-attachment" contenteditable="false" '
             f'data-attachment-path="{source}" '
             f'data-markdown-label="{markdown_label}">'
             '<span class="video-screen">'
@@ -181,14 +384,23 @@ def _render_video_attachments(html: str) -> str:
             '<span class="video-actions">'
             f'<a class="video-external-open" href="{source}">'
             "Open with system app"
-            "</a></span></span>"
+            "</a></span>"
+            f"{ai_controls}"
+            "</span>"
             '<span class="video-caret-slot" contenteditable="true">&#8203;</span>'
         )
 
     return _VIDEO_ATTACHMENT_LINK_PATTERN.sub(replace_link, html)
 
 
-def _render_document_attachments(html: str) -> str:
+def _render_document_attachments(
+    html: str,
+    attachment_summaries: dict[str, str] | None = None,
+    attachment_qa_results: dict[str, AttachmentQuestionAnswer] | None = None,
+) -> str:
+    attachment_summaries = attachment_summaries or {}
+    attachment_qa_results = attachment_qa_results or {}
+
     def replace_link(match: re.Match[str]) -> str:
         filename = match.group(1)
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", filename):
@@ -211,6 +423,12 @@ def _render_document_attachments(html: str) -> str:
                 f'data-attachment-path="{source}" '
                 f'data-preview-kind="{preview_kind}"></span>'
             )
+        ai_controls = _attachment_ai_controls(
+            filename,
+            source,
+            attachment_summaries,
+            attachment_qa_results,
+        )
         return (
             '<span class="attachment-caret-slot" contenteditable="true">&#8203;</span>'
             f'<span class="document-attachment document-{preview_kind}" '
@@ -221,7 +439,9 @@ def _render_document_attachments(html: str) -> str:
             '<span class="attachment-actions">'
             f'<a class="attachment-external-open" href="{source}">'
             "Open with system app"
-            "</a></span></span>"
+            "</a></span>"
+            f"{ai_controls}"
+            "</span>"
             '<span class="attachment-caret-slot" contenteditable="true">&#8203;</span>'
         )
 
@@ -561,6 +781,14 @@ class EditorBridge(QObject):
     def openLink(self, target: str) -> None:
         self.window._open_link(target)
 
+    @Slot(str)
+    def generateAttachmentSummary(self, stored_name: str) -> None:
+        self.window._generate_attachment_summary(stored_name)
+
+    @Slot(str, str)
+    def askAttachmentQuestion(self, stored_name: str, question: str) -> None:
+        self.window._ask_attachment_question(stored_name, question)
+
     @Slot(str, float, float, float, float)
     def previewVideo(
         self, target: str, x: float, y: float, width: float, height: float
@@ -606,6 +834,140 @@ class EditorBridge(QObject):
         self.window._maybe_set_title_from_paste(text, body_was_empty)
 
 
+class AttachmentAiWorker(QThread):
+    summary_ready = Signal(str, str, str, str, str)
+    question_ready = Signal(str, str, str, str, int, object)
+    cross_question_ready = Signal(str, str, str, int, object)
+    failed = Signal(str, str, str, str, str, str, int)
+
+    def __init__(
+        self,
+        notebook_path: Path,
+        note_id: str,
+        stored_name: str,
+        attachment_path: Path | None,
+        model: str,
+        task: Literal["summary", "question", "cross_question"],
+        parent: QObject,
+        note_generation: int,
+        question: str | None = None,
+        attachment_sources: tuple[tuple[str, Path], ...] = (),
+        transcription_model: str = "base",
+        transcription_language: str | None = None,
+        ocr_language: str = "eng",
+    ) -> None:
+        super().__init__(parent)
+        self.notebook_path = notebook_path
+        self.note_id = note_id
+        self.stored_name = stored_name
+        self.attachment_path = attachment_path
+        self.model = model
+        self.task = task
+        self.question = question
+        self.note_generation = note_generation
+        self.attachment_sources = attachment_sources
+        self.transcription_model = transcription_model
+        self.transcription_language = transcription_language
+        self.ocr_language = ocr_language
+
+    def run(self) -> None:
+        started_at = time.perf_counter()
+        try:
+            provider = OllamaProvider(self.model)
+            if self.task == "summary":
+                if self.attachment_path is None:
+                    raise ValueError("An attachment is required for a summary.")
+                segments = extract_attachment_text(
+                    self.attachment_path,
+                    transcription_model=self.transcription_model,
+                    transcription_language=self.transcription_language,
+                    ocr_language=self.ocr_language,
+                )
+                summary = summarize_attachment(segments, provider)
+            elif self.task == "question":
+                if self.attachment_path is None or self.question is None:
+                    raise ValueError("An attachment and question are required for Q&A.")
+                segments = extract_attachment_text(
+                    self.attachment_path,
+                    transcription_model=self.transcription_model,
+                    transcription_language=self.transcription_language,
+                    ocr_language=self.ocr_language,
+                )
+                answer = answer_attachment_question(
+                    segments,
+                    self.question,
+                    provider,
+                )
+            else:
+                if self.question is None or not self.attachment_sources:
+                    raise ValueError(
+                        "A question and at least one attachment are required for Q&A."
+                    )
+                segments, warnings = _extract_attachment_question_segments(
+                    self.attachment_sources,
+                    self.transcription_model,
+                    self.transcription_language,
+                    self.ocr_language,
+                )
+                if not segments:
+                    detail = "\n".join(warnings)
+                    raise ValueError(
+                        "No searchable text could be extracted from any "
+                        f"attachment.\n{detail}"
+                    )
+                answer = answer_attachment_question(
+                    segments,
+                    self.question,
+                    provider,
+                    separate_sources=True,
+                )
+                if warnings:
+                    answer = replace(answer, warnings=tuple(warnings))
+        except (OSError, RuntimeError, ValueError) as error:
+            self.failed.emit(
+                str(self.notebook_path),
+                self.note_id,
+                self.stored_name,
+                self.model,
+                self.task,
+                str(error),
+                self.note_generation,
+            )
+            return
+        elapsed_seconds = time.perf_counter() - started_at
+        if self.task == "summary":
+            summary = (
+                f"Time taken: {_format_elapsed_time(elapsed_seconds)}\n\n"
+                f"{summary}"
+            )
+            self.summary_ready.emit(
+                str(self.notebook_path),
+                self.note_id,
+                self.stored_name,
+                self.model,
+                summary,
+            )
+        elif self.task == "question":
+            answer = replace(answer, elapsed_seconds=elapsed_seconds)
+            self.question_ready.emit(
+                str(self.notebook_path),
+                self.note_id,
+                self.stored_name,
+                self.model,
+                self.note_generation,
+                answer,
+            )
+        else:
+            answer = replace(answer, elapsed_seconds=elapsed_seconds)
+            self.cross_question_ready.emit(
+                str(self.notebook_path),
+                self.note_id,
+                self.model,
+                self.note_generation,
+                answer,
+            )
+
+
 class NoteTreeWidget(QTreeWidget):
     note_drop_requested = Signal(object, object, object)
 
@@ -639,6 +1001,8 @@ class NoteTreeWidget(QTreeWidget):
 
 class NoteEditorView(QWebEngineView):
     files_dropped = Signal(list, float, float)
+    drag_position_changed = Signal(float, float)
+    drag_left = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -651,17 +1015,31 @@ class NoteEditorView(QWebEngineView):
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if self._has_local_files(event):
             event.acceptProposedAction()
+            self.drag_position_changed.emit(
+                event.position().x(), event.position().y()
+            )
         else:
-            event.ignore()
+            super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event: QDragMoveEvent) -> None:
         if self._has_local_files(event):
             event.acceptProposedAction()
+            self.drag_position_changed.emit(
+                event.position().x(), event.position().y()
+            )
         else:
-            event.ignore()
+            super().dragMoveEvent(event)
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
+        self.drag_left.emit()
+        super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:
-        self._emit_drop(event, event.position())
+        if self._has_local_files(event):
+            self._emit_drop(event, event.position())
+        else:
+            super().dropEvent(event)
+        self.drag_left.emit()
 
     def _emit_drop(self, event: QDropEvent, position) -> None:
         paths = [
@@ -856,6 +1234,9 @@ class MainWindow(QMainWindow):
         self.current_note_id: str | None = None
         self.current_markdown = ""
         self.current_note_metadata: dict[str, object] = {}
+        self._attachment_qa_results: dict[str, AttachmentQuestionAnswer] = {}
+        self._has_ai_attachments = False
+        self._active_note_generation = 0
         self._editor_focus_target = "other"
         self._editor_selection_in_table = False
         self._loading_tree = False
@@ -863,6 +1244,7 @@ class MainWindow(QMainWindow):
         self._pending_editor_focus = False
         self._editor_html = _load_editor_html()
         self._video_overlay: VideoPreviewOverlay | None = None
+        self._attachment_ai_worker: AttachmentAiWorker | None = None
         self.settings = QSettings("XreePad", "XreePad")
         self.actions: dict[str, QAction] = {}
         self.editor_action_keys = (
@@ -956,6 +1338,7 @@ class MainWindow(QMainWindow):
 
         exit_action = self._create_action("file.exit", "Exit", self.close)
         file_menu.addAction(exit_action)
+        file_menu.addSeparator()
         self.file_menu = file_menu
         self.exit_action = exit_action
         self.recent_notebook_actions: list[QAction] = []
@@ -976,6 +1359,14 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(
             self._create_action(
                 "edit.find", "Find...", self._focus_search, shortcut="Ctrl+F"
+            )
+        )
+        edit_menu.addSeparator()
+        edit_menu.addAction(
+            self._create_action(
+                "edit.preferences",
+                "Preferences...",
+                self._show_preferences_dialog,
             )
         )
         self.actions["edit.undo"].setEnabled(False)
@@ -1325,6 +1716,10 @@ class MainWindow(QMainWindow):
         self.editor = NoteEditorView()
         self.editor.setMinimumWidth(400)
         self.editor.files_dropped.connect(self._handle_editor_file_drop)
+        self.editor.drag_position_changed.connect(
+            self._update_attachment_drop_caret
+        )
+        self.editor.drag_left.connect(self._clear_attachment_drop_caret)
         self._video_overlay = VideoPreviewOverlay(self.editor)
         self._video_overlay.playback_error.connect(
             self._handle_video_playback_error
@@ -1335,20 +1730,58 @@ class MainWindow(QMainWindow):
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(8, 8, 8, 8)
         right_layout.addWidget(self.title_edit)
-        right_layout.addWidget(self.editor, 1)
+
+        self.editor_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.editor_splitter.setChildrenCollapsible(False)
+        self.editor_splitter.addWidget(self.editor)
+
+        attachment_panel = QWidget()
+        attachment_layout = QVBoxLayout(attachment_panel)
+        attachment_layout.setContentsMargins(0, 0, 0, 0)
+        attachment_layout.setSpacing(4)
+        attachment_header = QHBoxLayout()
         attachment_label = QLabel("Current note attachments")
-        right_layout.addWidget(attachment_label)
+        attachment_header.addWidget(attachment_label)
+        attachment_header.addStretch(1)
+        self.ask_all_attachments_button = QPushButton("Ask across files...")
+        self.ask_all_attachments_button.setToolTip(
+            "Ask one question using supported text and media attachments in this note."
+        )
+        self.ask_all_attachments_button.clicked.connect(
+            self._ask_across_note_attachments
+        )
+        attachment_header.addWidget(self.ask_all_attachments_button)
+        self.attachment_panel_toggle = QPushButton("Minimize")
+        self.attachment_panel_toggle.setToolTip(
+            "Minimize or restore the attachments panel."
+        )
+        self.attachment_panel_toggle.clicked.connect(
+            self._toggle_attachment_panel
+        )
+        attachment_header.addWidget(self.attachment_panel_toggle)
+        attachment_layout.addLayout(attachment_header)
         self.attachment_list = QListWidget()
         self.attachment_list.setIconSize(QSize(16, 16))
         self.attachment_list.setMinimumHeight(72)
-        self.attachment_list.setMaximumHeight(150)
         self.attachment_list.setToolTip(
-            "Double-click an attachment to open it with the system app."
+            "Double-click to open; right-click for summary and question actions."
+        )
+        self.attachment_list.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self.attachment_list.customContextMenuRequested.connect(
+            self._show_attachment_context_menu
         )
         self.attachment_list.itemDoubleClicked.connect(
             self._open_attachment_list_item
         )
-        right_layout.addWidget(self.attachment_list)
+        attachment_layout.addWidget(self.attachment_list)
+        self.editor_splitter.addWidget(attachment_panel)
+        self.editor_splitter.setStretchFactor(0, 1)
+        self.editor_splitter.setStretchFactor(1, 0)
+        self.editor_splitter.setSizes([520, 150])
+        right_layout.addWidget(self.editor_splitter, 1)
+        self._attachment_panel_expanded_size = 150
 
         for watched in (
             self.tree,
@@ -1567,9 +2000,11 @@ class MainWindow(QMainWindow):
         if previous_store is not None:
             previous_store.close()
         self.notebook_path = path
+        self._active_note_generation += 1
         self.current_note_id = None
         self.current_markdown = ""
         self.current_note_metadata = {}
+        self._attachment_qa_results.clear()
         self._refresh_attachment_list()
         self._refresh_tree()
         base_url = QUrl.fromLocalFile(str(path) + os.sep)
@@ -1600,7 +2035,7 @@ class MainWindow(QMainWindow):
         if not paths:
             empty_action = QAction("No recent notebooks", self)
             empty_action.setEnabled(False)
-            self.file_menu.insertAction(self.exit_action, empty_action)
+            self.file_menu.addAction(empty_action)
             self.recent_notebook_actions.append(empty_action)
             return
 
@@ -1614,7 +2049,7 @@ class MainWindow(QMainWindow):
                     Path(selected_path)
                 )
             )
-            self.file_menu.insertAction(self.exit_action, action)
+            self.file_menu.addAction(action)
             self.recent_notebook_actions.append(action)
 
     def _remember_recent_notebook(self, path: Path) -> None:
@@ -1674,6 +2109,8 @@ class MainWindow(QMainWindow):
             if not self._save_current_note():
                 return
             previous_markdown = self.current_markdown
+            self._active_note_generation += 1
+            self._attachment_qa_results.clear()
             self.current_note_id = None
             self.current_markdown = ""
             self.current_note_metadata = {}
@@ -1739,6 +2176,8 @@ class MainWindow(QMainWindow):
         note = self.store.get_note(note_id)
         if note is None:
             return
+        self._active_note_generation += 1
+        self._attachment_qa_results.clear()
         self.current_note_id = note_id
         self.current_markdown = str(note["markdown"])
         self.current_note_metadata = dict(note["metadata"])
@@ -1980,6 +2419,8 @@ class MainWindow(QMainWindow):
                 "if (window.forgetNoteHistory) "
                 f"window.forgetNoteHistory({json.dumps(sorted(deleted_note_ids))});"
             )
+        self._active_note_generation += 1
+        self._attachment_qa_results.clear()
         self.current_note_id = None
         self.current_markdown = ""
         self._refresh_attachment_list()
@@ -2085,7 +2526,11 @@ class MainWindow(QMainWindow):
             return
         self._stop_video_overlay()
         self._clear_inline_pdf_previews()
-        html = self._markdown_to_html(self.current_markdown)
+        try:
+            html = self._markdown_to_html(self.current_markdown)
+        except ValueError as error:
+            self._show_error(f"Could not render note attachments: {error}")
+            return
         self._prepare_inline_pdf_previews(html)
         script = (
             "window.setDocument("
@@ -2103,7 +2548,17 @@ class MainWindow(QMainWindow):
         self.editor.page().runJavaScript(script)
 
     def _markdown_to_html(self, markdown: str) -> str:
-        html = _markdown_to_html(markdown)
+        summaries = self.current_note_metadata.get("attachment_summaries", {})
+        if not isinstance(summaries, dict) or any(
+            not isinstance(stored_name, str) or not isinstance(summary, str)
+            for stored_name, summary in summaries.items()
+        ):
+            raise ValueError("Attachment summary metadata is invalid.")
+        html = _markdown_to_html(
+            markdown,
+            summaries,
+            self._attachment_qa_results,
+        )
         store = self.store
         if store is None:
             return html
@@ -2259,6 +2714,45 @@ class MainWindow(QMainWindow):
         self._focus_editor_body()
         self._schedule_save()
 
+    def _toggle_attachment_panel(self) -> None:
+        if self.attachment_list.isVisible():
+            sizes = self.editor_splitter.sizes()
+            if len(sizes) == 2 and sizes[1] > 0:
+                self._attachment_panel_expanded_size = sizes[1]
+            self.attachment_list.hide()
+            self.attachment_panel_toggle.setText("Restore")
+            total_size = sum(sizes)
+            self.editor_splitter.setSizes(
+                [max(120, total_size - 40), min(total_size, 40)]
+            )
+            return
+
+        self.attachment_list.show()
+        self.attachment_panel_toggle.setText("Minimize")
+        sizes = self.editor_splitter.sizes()
+        total_size = sum(sizes)
+        restored_size = min(
+            max(self._attachment_panel_expanded_size, 100),
+            max(100, total_size - 120),
+        )
+        self.editor_splitter.setSizes(
+            [max(120, total_size - restored_size), restored_size]
+        )
+
+    def _update_attachment_drop_caret(self, x: float, y: float) -> None:
+        self.editor.page().runJavaScript(
+            "if (window.updateAttachmentDropCaret) "
+            "window.updateAttachmentDropCaret("
+            + json.dumps([x, y])
+            + ");"
+        )
+
+    def _clear_attachment_drop_caret(self) -> None:
+        self.editor.page().runJavaScript(
+            "if (window.clearAttachmentDropCaret) "
+            "window.clearAttachmentDropCaret();"
+        )
+
     def _handle_editor_file_drop(
         self, paths: list[str], x: float, y: float
     ) -> None:
@@ -2382,6 +2876,8 @@ class MainWindow(QMainWindow):
 
     def _refresh_attachment_list(self) -> None:
         self.attachment_list.clear()
+        self._has_ai_attachments = False
+        self._update_cross_attachment_question_button()
         if self.store is None or self.current_note_id is None:
             empty_item = QListWidgetItem("Select a note to see its attachments")
             empty_item.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -2399,10 +2895,13 @@ class MainWindow(QMainWindow):
             return
         for attachment in attachments:
             name = str(attachment["original_name"])
+            stored_name = str(attachment["stored_name"])
+            if Path(stored_name).suffix.casefold() in _AI_ATTACHMENT_SUFFIXES:
+                self._has_ai_attachments = True
             item = QListWidgetItem(_attachment_icon(), name)
             item.setData(
                 ATTACHMENT_NAME_ROLE,
-                str(attachment["stored_name"]),
+                stored_name,
             )
             item.setToolTip(
                 f"{name}\n"
@@ -2410,6 +2909,882 @@ class MainWindow(QMainWindow):
                 "Double-click to open with the system app."
             )
             self.attachment_list.addItem(item)
+        self._update_cross_attachment_question_button()
+
+    def _update_cross_attachment_question_button(self) -> None:
+        self.ask_all_attachments_button.setEnabled(
+            self._has_ai_attachments
+            and self._attachment_ai_worker is None
+        )
+
+    def _show_preferences_dialog(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Preferences")
+        dialog.setWindowIcon(_application_icon())
+        dialog.setMinimumWidth(460)
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+
+        transcription_model = QComboBox(dialog)
+        for model_size in _TRANSCRIPTION_MODEL_SIZES:
+            transcription_model.addItem(model_size, model_size)
+        previous_model = str(
+            self.settings.value("ai/whisperModel", "base", type=str)
+        )
+        selected_model_index = transcription_model.findData(previous_model)
+        transcription_model.setCurrentIndex(
+            selected_model_index
+            if selected_model_index >= 0
+            else transcription_model.findData("base")
+        )
+        form.addRow("Speech model size:", transcription_model)
+
+        transcription_language = QComboBox(dialog)
+        for code, label in _whisper_language_options():
+            transcription_language.addItem(label, code)
+        previous_language = str(
+            self.settings.value("ai/whisperLanguage", "auto", type=str)
+        )
+        language_index = transcription_language.findData(previous_language)
+        transcription_language.setCurrentIndex(
+            language_index if language_index >= 0 else 0
+        )
+        form.addRow("Speech language:", transcription_language)
+        form.addRow(
+            "",
+            QLabel(
+                "Auto-detect lets Whisper identify the spoken language. "
+                "The model is downloaded when first used.",
+                dialog,
+            ),
+        )
+
+        ocr_language = QComboBox(dialog)
+        ocr_language.setEditable(True)
+        ocr_language.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        installed_ocr_languages: tuple[str, ...] = ()
+        try:
+            installed_ocr_languages = available_tesseract_languages()
+        except AttachmentTextExtractionError as error:
+            ocr_status_text = str(error)
+        else:
+            ocr_status_text = (
+                "Installed Tesseract languages: "
+                + ", ".join(installed_ocr_languages)
+                + ". Use + to combine languages, for example eng+ind."
+            )
+            for language in installed_ocr_languages:
+                ocr_language.addItem(language, language)
+            if {"eng", "ind"}.issubset(installed_ocr_languages):
+                ocr_language.addItem("eng+ind", "eng+ind")
+        previous_ocr_language = str(
+            self.settings.value(
+                "ai/ocrLanguage",
+                os.environ.get("XREEPAD_OCR_LANGUAGE", "eng"),
+                type=str,
+            )
+        )
+        ocr_language.setCurrentText(previous_ocr_language)
+        form.addRow("OCR language(s):", ocr_language)
+        ocr_status = QLabel(ocr_status_text, dialog)
+        ocr_status.setWordWrap(True)
+        form.addRow("", ocr_status)
+
+        ollama_model = QComboBox(dialog)
+        installed_ollama_models: list[str] = []
+        try:
+            installed_ollama_models = OllamaProvider(
+                timeout_seconds=5
+            ).list_models()
+        except LocalModelProviderError as error:
+            ollama_status_text = f"Could not list Ollama models: {error}"
+        else:
+            ollama_status_text = (
+                "Choose a locally installed Ollama model for summaries and Q&A."
+                if installed_ollama_models
+                else "No Ollama models are installed. Run `ollama pull qwen3:4b`."
+            )
+            for model in installed_ollama_models:
+                ollama_model.addItem(model, model)
+        previous_ollama_model = str(
+            self.settings.value("ai/ollamaModel", "", type=str)
+        )
+        if installed_ollama_models:
+            model_index = ollama_model.findData(previous_ollama_model)
+            ollama_model.setCurrentIndex(model_index if model_index >= 0 else 0)
+        else:
+            ollama_model.addItem(
+                previous_ollama_model or "Ollama unavailable",
+                previous_ollama_model,
+            )
+            ollama_model.setEnabled(False)
+        form.addRow("Ollama model:", ollama_model)
+        ollama_status = QLabel(ollama_status_text, dialog)
+        ollama_status.setWordWrap(True)
+        form.addRow("", ollama_status)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel,
+            dialog,
+        )
+
+        def save_preferences() -> None:
+            language = ocr_language.currentText().strip()
+            language_codes = language.split("+")
+            if (
+                not language
+                or not all(
+                    re.fullmatch(r"[A-Za-z0-9_]+", code)
+                    for code in language_codes
+                )
+            ):
+                QMessageBox.warning(
+                    dialog,
+                    "Invalid OCR language",
+                    "Enter one or more Tesseract language codes separated by '+'.",
+                )
+                return
+            if installed_ocr_languages and any(
+                code not in installed_ocr_languages for code in language_codes
+            ):
+                QMessageBox.warning(
+                    dialog,
+                    "OCR language unavailable",
+                    "Choose only languages installed in Tesseract.",
+                )
+                return
+
+            model_size = transcription_model.currentData()
+            speech_language = transcription_language.currentData()
+            self.settings.setValue("ai/whisperModel", model_size)
+            self.settings.setValue("ai/whisperLanguage", speech_language)
+            self.settings.setValue("ai/ocrLanguage", language)
+            if installed_ollama_models:
+                self.settings.setValue(
+                    "ai/ollamaModel",
+                    ollama_model.currentData(),
+                )
+            dialog.accept()
+
+        buttons.accepted.connect(save_preferences)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    def _transcription_model_for_sources(
+        self,
+        paths: tuple[Path, ...],
+    ) -> str | None:
+        if not any(
+            path.suffix.casefold() in MEDIA_ATTACHMENT_SUFFIXES
+            for path in paths
+        ):
+            return "base"
+        model = str(self.settings.value("ai/whisperModel", "base", type=str))
+        if model not in _TRANSCRIPTION_MODEL_SIZES:
+            self._show_error(
+                "Select a valid speech model size in Edit > Preferences."
+            )
+            return None
+        return model
+
+    def _transcription_language_for_sources(
+        self,
+        paths: tuple[Path, ...],
+    ) -> tuple[bool, str | None]:
+        if not any(
+            path.suffix.casefold() in MEDIA_ATTACHMENT_SUFFIXES
+            for path in paths
+        ):
+            return True, None
+        language = str(
+            self.settings.value("ai/whisperLanguage", "auto", type=str)
+        )
+        if language == "auto":
+            return True, None
+        supported_languages = {code for code, _ in _whisper_language_options()}
+        if language not in supported_languages:
+            self._show_error(
+                "Select a valid speech language in Edit > Preferences."
+            )
+            return False, None
+        return True, language
+
+    def _selected_ocr_language(self) -> str:
+        return str(
+            self.settings.value(
+                "ai/ocrLanguage",
+                os.environ.get("XREEPAD_OCR_LANGUAGE", "eng"),
+                type=str,
+            )
+        )
+
+    def _select_ollama_model(self) -> str | None:
+        try:
+            models = OllamaProvider(timeout_seconds=5).list_models()
+        except LocalModelProviderError as error:
+            self._show_error(f"Could not list locally installed Ollama models: {error}")
+            return None
+        if not models:
+            self._show_error(
+                "No Ollama models are installed. Run `ollama pull qwen3:4b` "
+                "then select one in Edit > Preferences."
+            )
+            return None
+
+        model = str(self.settings.value("ai/ollamaModel", "", type=str))
+        if model not in models:
+            message = (
+                "Select an installed Ollama model in Edit > Preferences."
+                if not model
+                else f"The preferred Ollama model '{model}' is not installed. "
+                "Choose another model in Edit > Preferences."
+            )
+            self._show_error(message)
+            return None
+        return model
+
+    def _generate_attachment_summary(self, stored_name: str) -> None:
+        if (
+            self.store is None
+            or self.current_note_id is None
+            or self.notebook_path is None
+        ):
+            self._show_error("Select a note before summarizing an attachment.")
+            return
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", stored_name):
+            self._show_error("This attachment path is not valid.")
+            return
+        if self._attachment_ai_worker is not None:
+            self.statusBar().showMessage(
+                "Another attachment AI task is already running."
+            )
+            return
+        note_id = self.current_note_id
+        try:
+            attachment = next(
+                (
+                    item
+                    for item in self.store.list_attachments(note_id)
+                    if item["stored_name"] == stored_name
+                ),
+                None,
+            )
+            if attachment is None:
+                raise ValueError("This attachment does not belong to the active note.")
+            path = self.store.attachment_path(stored_name)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self._show_error(f"Could not prepare attachment summary: {error}")
+            return
+        if path.suffix.casefold() not in _AI_ATTACHMENT_SUFFIXES:
+            self._show_error(
+                "Summaries are supported for text, PDF, audio, and video files."
+            )
+            return
+        if not path.is_file():
+            self._show_error(f"Attachment not found: {stored_name}")
+            return
+
+        if not self._save_current_note():
+            return
+        try:
+            self._clear_attachment_summary_result(note_id, stored_name)
+        except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as error:
+            self._show_error(f"Could not clear the previous attachment summary: {error}")
+            return
+
+        transcription_model = self._transcription_model_for_sources((path,))
+        if transcription_model is None:
+            return
+        language_valid, transcription_language = (
+            self._transcription_language_for_sources((path,))
+        )
+        if not language_valid:
+            return
+        model = self._select_ollama_model()
+        if model is None:
+            return
+
+        worker = AttachmentAiWorker(
+            self.notebook_path,
+            note_id,
+            stored_name,
+            path,
+            model,
+            "summary",
+            self,
+            self._active_note_generation,
+            transcription_model=transcription_model,
+            transcription_language=transcription_language,
+            ocr_language=self._selected_ocr_language(),
+        )
+        self._attachment_ai_worker = worker
+        self._update_cross_attachment_question_button()
+        worker.summary_ready.connect(self._attachment_summary_completed)
+        worker.question_ready.connect(self._attachment_question_completed)
+        worker.failed.connect(self._attachment_ai_failed)
+        worker.finished.connect(
+            lambda current_worker=worker: self._attachment_ai_worker_finished(
+                current_worker
+            )
+        )
+        self._set_attachment_summary_status(stored_name, "generating")
+        self.statusBar().showMessage(f"Generating summary for {path.name}...")
+        worker.start()
+
+    def _ask_attachment_question(
+        self,
+        stored_name: str,
+        question: str,
+    ) -> None:
+        had_existing_result = (
+            self._attachment_qa_results.pop(stored_name, None) is not None
+        )
+        question = question.strip()
+        if not question:
+            self._set_attachment_question_status(
+                stored_name,
+                "error",
+                "Enter a question about the attachment.",
+            )
+            return
+        if (
+            self.store is None
+            or self.current_note_id is None
+            or self.notebook_path is None
+        ):
+            self._show_error("Select a note before asking about an attachment.")
+            return
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", stored_name):
+            self._set_attachment_question_status(
+                stored_name,
+                "error",
+                "This attachment path is not valid.",
+            )
+            return
+        if self._attachment_ai_worker is not None:
+            self._set_attachment_question_status(
+                stored_name,
+                "error",
+                "Another attachment AI task is already running.",
+            )
+            return
+
+        note_id = self.current_note_id
+        try:
+            attachment = next(
+                (
+                    item
+                    for item in self.store.list_attachments(note_id)
+                    if item["stored_name"] == stored_name
+                ),
+                None,
+            )
+            if attachment is None:
+                raise ValueError("This attachment does not belong to the active note.")
+            path = self.store.attachment_path(stored_name)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self._set_attachment_question_status(
+                stored_name,
+                "error",
+                str(error),
+            )
+            self._show_error(f"Could not prepare attachment question: {error}")
+            return
+        if path.suffix.casefold() not in _AI_ATTACHMENT_SUFFIXES:
+            message = (
+                "Questions are supported for text, PDF, audio, and video files."
+            )
+            self._set_attachment_question_status(stored_name, "error", message)
+            self._show_error(message)
+            return
+        if not path.is_file():
+            message = f"Attachment not found: {stored_name}"
+            self._set_attachment_question_status(stored_name, "error", message)
+            self._show_error(message)
+            return
+
+        transcription_model = self._transcription_model_for_sources((path,))
+        if transcription_model is None:
+            return
+        language_valid, transcription_language = (
+            self._transcription_language_for_sources((path,))
+        )
+        if not language_valid:
+            return
+        model = self._select_ollama_model()
+        if model is None:
+            return
+        if not self._save_current_note():
+            return
+        if had_existing_result:
+            self._send_current_document()
+
+        worker = AttachmentAiWorker(
+            self.notebook_path,
+            note_id,
+            stored_name,
+            path,
+            model,
+            "question",
+            self,
+            self._active_note_generation,
+            question,
+            transcription_model=transcription_model,
+            transcription_language=transcription_language,
+            ocr_language=self._selected_ocr_language(),
+        )
+        self._attachment_ai_worker = worker
+        self._update_cross_attachment_question_button()
+        worker.summary_ready.connect(self._attachment_summary_completed)
+        worker.question_ready.connect(self._attachment_question_completed)
+        worker.failed.connect(self._attachment_ai_failed)
+        worker.finished.connect(
+            lambda current_worker=worker: self._attachment_ai_worker_finished(
+                current_worker
+            )
+        )
+        self._set_attachment_question_status(stored_name, "answering")
+        self.statusBar().showMessage(f"Answering question about {path.name}...")
+        worker.start()
+
+    def _ask_across_note_attachments(self) -> None:
+        if (
+            self.store is None
+            or self.current_note_id is None
+            or self.notebook_path is None
+        ):
+            self._show_error("Select a note before asking about its attachments.")
+            return
+        if self._attachment_ai_worker is not None:
+            self.statusBar().showMessage(
+                "Another attachment AI task is already running."
+            )
+            return
+
+        note_id = self.current_note_id
+        try:
+            attachments = self.store.list_attachments(note_id)
+            sources = []
+            for index, attachment in enumerate(attachments, start=1):
+                stored_name = str(attachment["stored_name"])
+                if Path(stored_name).suffix.casefold() not in _AI_ATTACHMENT_SUFFIXES:
+                    continue
+                path = self.store.attachment_path(stored_name)
+                if not path.is_file():
+                    raise ValueError(f"Attachment not found: {stored_name}")
+                source_name = (
+                    f"Attachment {index}: {attachment['original_name']}"
+                )
+                sources.append((source_name, path))
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self._show_error(f"Could not prepare attachment question: {error}")
+            return
+        if not sources:
+            self._show_error(
+                "This note has no supported text, PDF, audio, or video attachments."
+            )
+            return
+
+        question, accepted = QInputDialog.getMultiLineText(
+            self,
+            "Ask across attachments",
+            "Question for supported text and media attachments:",
+        )
+        if not accepted:
+            return
+        question = question.strip()
+        if not question:
+            self._show_error("Enter a question about the attachments.")
+            return
+
+        transcription_model = self._transcription_model_for_sources(
+            tuple(path for _, path in sources)
+        )
+        if transcription_model is None:
+            return
+        language_valid, transcription_language = (
+            self._transcription_language_for_sources(
+                tuple(path for _, path in sources)
+            )
+        )
+        if not language_valid:
+            return
+        model = self._select_ollama_model()
+        if model is None:
+            return
+        if not self._save_current_note():
+            return
+
+        worker = AttachmentAiWorker(
+            notebook_path=self.notebook_path,
+            note_id=note_id,
+            stored_name="",
+            attachment_path=None,
+            model=model,
+            task="cross_question",
+            parent=self,
+            note_generation=self._active_note_generation,
+            question=question,
+            attachment_sources=tuple(sources),
+            transcription_model=transcription_model,
+            transcription_language=transcription_language,
+            ocr_language=self._selected_ocr_language(),
+        )
+        self._attachment_ai_worker = worker
+        self._update_cross_attachment_question_button()
+        worker.summary_ready.connect(self._attachment_summary_completed)
+        worker.question_ready.connect(self._attachment_question_completed)
+        worker.cross_question_ready.connect(
+            self._cross_attachment_question_completed
+        )
+        worker.failed.connect(self._attachment_ai_failed)
+        worker.finished.connect(
+            lambda current_worker=worker: self._attachment_ai_worker_finished(
+                current_worker
+            )
+        )
+        self.statusBar().showMessage(
+            f"Searching {len(sources)} attachment(s) and generating an answer..."
+        )
+        worker.start()
+
+    def _set_attachment_summary_status(
+        self,
+        stored_name: str,
+        status: str,
+        message: str = "",
+    ) -> None:
+        self.editor.page().runJavaScript(
+            "if (window.setAttachmentSummaryStatus) "
+            "window.setAttachmentSummaryStatus("
+            + json.dumps(stored_name)
+            + ", "
+            + json.dumps(status)
+            + ", "
+            + json.dumps(message)
+            + ");"
+        )
+
+    def _set_attachment_question_status(
+        self,
+        stored_name: str,
+        status: str,
+        message: str = "",
+    ) -> None:
+        self.editor.page().runJavaScript(
+            "if (window.setAttachmentQuestionStatus) "
+            "window.setAttachmentQuestionStatus("
+            + json.dumps(stored_name)
+            + ", "
+            + json.dumps(status)
+            + ", "
+            + json.dumps(message)
+            + ");"
+        )
+
+    def _attachment_summary_completed(
+        self,
+        notebook_path: str,
+        note_id: str,
+        stored_name: str,
+        model: str,
+        summary: str,
+    ) -> None:
+        try:
+            self._save_attachment_summary_result(
+                Path(notebook_path),
+                note_id,
+                stored_name,
+                summary,
+            )
+        except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as error:
+            if self._is_active_summary_target(notebook_path, note_id):
+                self._set_attachment_summary_status(
+                    stored_name,
+                    "error",
+                    str(error),
+                )
+            self._show_error(f"Could not save attachment summary: {error}")
+            return
+        self.statusBar().showMessage(
+            f"Summary generated with {model} and saved to the note.",
+            5000,
+        )
+
+    def _show_attachment_summary_result(
+        self,
+        stored_name: str,
+        summary: str,
+    ) -> None:
+        message_box = QMessageBox(self)
+        message_box.setWindowTitle(f"Summary: {stored_name}")
+        message_box.setTextFormat(Qt.TextFormat.PlainText)
+        message_box.setText(summary)
+        message_box.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        message_box.exec()
+
+    def _attachment_question_completed(
+        self,
+        notebook_path: str,
+        note_id: str,
+        stored_name: str,
+        model: str,
+        note_generation: int,
+        answer: object,
+    ) -> None:
+        if not self._is_active_question_target(
+            notebook_path,
+            note_id,
+            note_generation,
+        ):
+            return
+        if not isinstance(answer, AttachmentQuestionAnswer):
+            message = "The attachment answer was invalid."
+            self._set_attachment_question_status(stored_name, "error", message)
+            self._show_error(message)
+            return
+        self._attachment_qa_results[stored_name] = answer
+        self._send_current_document()
+        self.statusBar().showMessage(
+            f"Answered with {model}. This result is temporary.",
+            5000,
+        )
+
+    def _cross_attachment_question_completed(
+        self,
+        notebook_path: str,
+        note_id: str,
+        model: str,
+        note_generation: int,
+        answer: object,
+    ) -> None:
+        if not self._is_active_question_target(
+            notebook_path,
+            note_id,
+            note_generation,
+        ):
+            return
+        if not isinstance(answer, AttachmentQuestionAnswer):
+            self._show_error("The attachment answer was invalid.")
+            return
+
+        elapsed_text = (
+            f"Time taken: {_format_elapsed_time(answer.elapsed_seconds)}\n\n"
+            if answer.elapsed_seconds is not None
+            else ""
+        )
+        answer_text = (
+            f"{elapsed_text}Question: {answer.question}\n\n{answer.answer}"
+        )
+        if answer.warnings:
+            answer_text += (
+                "\n\nAttachments with extraction issues:\n"
+                + "\n".join(f"- {warning}" for warning in answer.warnings)
+            )
+        message_box = QMessageBox(self)
+        message_box.setWindowTitle("Answer across attachments")
+        message_box.setTextFormat(Qt.TextFormat.PlainText)
+        message_box.setText(answer_text)
+        message_box.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        message_box.exec()
+        self.statusBar().showMessage(
+            f"Answered across attachments with {model}. This result is temporary.",
+            5000,
+        )
+
+    def _attachment_ai_failed(
+        self,
+        notebook_path: str,
+        note_id: str,
+        stored_name: str,
+        model: str,
+        task: str,
+        error: str,
+        note_generation: int,
+    ) -> None:
+        if task == "summary":
+            is_active = self._is_active_summary_target(notebook_path, note_id)
+        else:
+            is_active = self._is_active_question_target(
+                notebook_path,
+                note_id,
+                note_generation,
+            )
+        if not is_active:
+            return
+        if task == "summary":
+            self._set_attachment_summary_status(
+                stored_name,
+                "error",
+                error,
+            )
+            self._show_error(f"Could not summarize attachment with {model}: {error}")
+        elif task == "cross_question":
+            self._show_error(
+                f"Could not answer across attachments with {model}: {error}"
+            )
+        else:
+            self._set_attachment_question_status(stored_name, "error", error)
+            self._show_error(
+                f"Could not answer attachment question with {model}: {error}"
+            )
+
+    def _save_attachment_summary_result(
+        self,
+        notebook_path: Path,
+        note_id: str,
+        stored_name: str,
+        summary: str,
+    ) -> None:
+        notebook_path = notebook_path.expanduser().resolve()
+        if self.store is not None and self.notebook_path == notebook_path:
+            store = self.store
+            uses_active_store = True
+        else:
+            if not (notebook_path / DATABASE_NAME).is_file():
+                raise ValueError("The source notebook is no longer available.")
+            store = NotebookStore(notebook_path)
+            uses_active_store = False
+
+        try:
+            note = store.get_note(note_id)
+            if note is None:
+                raise KeyError("The source note no longer exists.")
+            attachments = store.list_attachments(note_id)
+            if not any(item["stored_name"] == stored_name for item in attachments):
+                raise ValueError("The attachment no longer belongs to the source note.")
+
+            metadata = dict(note["metadata"])
+            stored_summaries = metadata.get("attachment_summaries", {})
+            if not isinstance(stored_summaries, dict) or any(
+                not isinstance(name, str) or not isinstance(text, str)
+                for name, text in stored_summaries.items()
+            ):
+                raise ValueError("Attachment summary metadata is invalid.")
+            summaries = dict(stored_summaries)
+            summaries[stored_name] = summary
+            metadata["attachment_summaries"] = summaries
+            store.update_note_metadata(note_id, metadata)
+        finally:
+            if not uses_active_store:
+                store.close()
+
+        if (
+            self.notebook_path == notebook_path
+            and self.current_note_id == note_id
+        ):
+            self.current_note_metadata = metadata
+            self._send_current_document()
+
+    def _clear_attachment_summary_result(
+        self,
+        note_id: str,
+        stored_name: str,
+    ) -> None:
+        if self.store is None or self.current_note_id != note_id:
+            raise ValueError("The source note is no longer active.")
+        metadata = dict(self.current_note_metadata)
+        stored_summaries = metadata.get("attachment_summaries", {})
+        if not isinstance(stored_summaries, dict) or any(
+            not isinstance(name, str) or not isinstance(text, str)
+            for name, text in stored_summaries.items()
+        ):
+            raise ValueError("Attachment summary metadata is invalid.")
+        if stored_name not in stored_summaries:
+            return
+
+        summaries = dict(stored_summaries)
+        del summaries[stored_name]
+        if summaries:
+            metadata["attachment_summaries"] = summaries
+        else:
+            metadata.pop("attachment_summaries", None)
+        self.store.update_note_metadata(note_id, metadata)
+        self.current_note_metadata = metadata
+        self._send_current_document()
+
+    def _is_active_summary_target(
+        self,
+        notebook_path: str,
+        note_id: str,
+    ) -> bool:
+        return (
+            self.notebook_path == Path(notebook_path)
+            and self.current_note_id == note_id
+        )
+
+    def _is_active_question_target(
+        self,
+        notebook_path: str,
+        note_id: str,
+        note_generation: int,
+    ) -> bool:
+        return (
+            self._is_active_summary_target(notebook_path, note_id)
+            and self._active_note_generation == note_generation
+        )
+
+    def _attachment_ai_worker_finished(
+        self,
+        worker: AttachmentAiWorker,
+    ) -> None:
+        if self._attachment_ai_worker is worker:
+            self._attachment_ai_worker = None
+            self._update_cross_attachment_question_button()
+        worker.deleteLater()
+
+    def _show_attachment_context_menu(self, position: QPoint) -> None:
+        item = self.attachment_list.itemAt(position)
+        if item is None:
+            return
+        stored_name = item.data(ATTACHMENT_NAME_ROLE)
+        if not isinstance(stored_name, str):
+            return
+        if Path(stored_name).suffix.casefold() not in _AI_ATTACHMENT_SUFFIXES:
+            return
+
+        menu = QMenu(self)
+        summary_action = menu.addAction("Summarize attachment")
+        summary_action.triggered.connect(
+            lambda: self._generate_attachment_summary(stored_name)
+        )
+        summaries = self.current_note_metadata.get("attachment_summaries", {})
+        if isinstance(summaries, dict) and isinstance(
+            summaries.get(stored_name), str
+        ):
+            view_summary_action = menu.addAction("View saved summary")
+            view_summary_action.triggered.connect(
+                lambda: self._show_saved_attachment_summary(stored_name)
+            )
+        question_action = menu.addAction("Ask about attachment...")
+        question_action.triggered.connect(
+            lambda: self._ask_attachment_question_from_menu(stored_name)
+        )
+        menu.exec(self.attachment_list.mapToGlobal(position))
+
+    def _show_saved_attachment_summary(self, stored_name: str) -> None:
+        summaries = self.current_note_metadata.get("attachment_summaries", {})
+        summary = summaries.get(stored_name) if isinstance(summaries, dict) else None
+        if not isinstance(summary, str) or not summary:
+            self._show_error("There is no saved summary for this attachment.")
+            return
+        self._show_attachment_summary_result(stored_name, summary)
+
+    def _ask_attachment_question_from_menu(self, stored_name: str) -> None:
+        question, accepted = QInputDialog.getMultiLineText(
+            self,
+            "Ask about attachment",
+            "Question about this attachment:",
+        )
+        if accepted:
+            self._ask_attachment_question(stored_name, question)
 
     def _open_attachment_list_item(self, item: QListWidgetItem) -> None:
         stored_name = item.data(ATTACHMENT_NAME_ROLE)
@@ -2551,7 +3926,18 @@ class MainWindow(QMainWindow):
         layout.addWidget(buttons)
         dialog.exec()
 
+    def _stop_attachment_ai_worker(self) -> None:
+        worker = self._attachment_ai_worker
+        if worker is None:
+            return
+        self._attachment_ai_worker = None
+        if worker.isRunning():
+            # The worker only reads attachments; shutdown must abandon its AI call.
+            worker.terminate()
+            worker.wait()
+
     def closeEvent(self, event) -> None:
+        self._stop_attachment_ai_worker()
         if not self._save_current_note():
             event.ignore()
             return

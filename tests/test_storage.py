@@ -283,7 +283,18 @@ class NotebookStoreTests(unittest.TestCase):
             video_html,
         )
         self.assertIn(
-            '</a></span></span><span class="video-caret-slot" '
+            '</a></span><button class="attachment-summary-generate" '
+            'data-attachment-path="attachments/recording.webm" '
+            'data-has-summary="false" type="button">Generate summary</button>',
+            video_html,
+        )
+        self.assertIn(
+            '<textarea class="attachment-qa-input" '
+            'placeholder="Ask about this attachment..."></textarea>',
+            video_html,
+        )
+        self.assertIn(
+            '</span></span><span class="video-caret-slot" '
             'contenteditable="true">',
             video_html,
         )
@@ -330,6 +341,16 @@ class NotebookStoreTests(unittest.TestCase):
             self.assertEqual(round_trip, original_markdown)
             self.assertEqual(round_trip.count("attachments/"), 1)
             self.assertNotIn("\u200b", round_trip)
+
+    def test_playing_video_preview_round_trips_as_one_attachment_link(self) -> None:
+        window = MainWindow.__new__(MainWindow)
+        original_markdown = "[sample.mp4](attachments/sample.mp4)"
+        preview_html = _markdown_to_html(original_markdown).replace(
+            'class="video-attachment"',
+            'class="video-attachment video-playing"',
+        )
+
+        self.assertEqual(window._html_to_markdown(preview_html), original_markdown)
 
     def test_video_preview_starts_overlay_at_editor_coordinates(self) -> None:
         window = MainWindow.__new__(MainWindow)
@@ -744,6 +765,22 @@ class MarkdownRoundTripTests(unittest.TestCase):
         self.assertIn("*italic*", result)
         self.assertIn("- one", result)
         self.assertIn("[link](https://example.com)", result)
+
+    def test_horizontal_rule_toolbar_and_markdown_round_trip(self) -> None:
+        editor_html = _load_editor_html()
+        markdown = "Before\n\n---\n\nAfter"
+        html = MARKDOWN.render(markdown)
+        converted = GfmMarkdownConverter(
+            heading_style="ATX",
+            bullets="-",
+            strip=["script", "style"],
+        ).convert(html).strip()
+
+        self.assertIn('id="horizontal-rule-button"', editor_html)
+        self.assertIn('document.execCommand("insertHorizontalRule"', editor_html)
+        self.assertIn('source.setRangeText(prefix + "---" + suffix', editor_html)
+        self.assertIn("<hr", html)
+        self.assertEqual(converted, markdown)
 
     def test_gfm_table_round_trip_preserves_cells_and_alignment(self) -> None:
         markdown = (
