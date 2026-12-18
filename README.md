@@ -57,3 +57,9 @@ python -m unittest discover -s tests
 ```
 
 Notebook archives contain the SQLite database and attachments so a notebook can be moved to another PC. Restore validates the archive and keeps replaced notebook data in a backup folder.
+
+## License
+
+This project is licensed under the **MIT License**.
+
+See the LICENSE file for more details.
