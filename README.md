@@ -60,6 +60,6 @@ Notebook archives contain the SQLite database and attachments so a notebook can 
 
 ## License
 
-This project is licensed under the **MIT License**.
+This project is licensed under the **GPLv3 License**.
 
 See the LICENSE file for more details.
