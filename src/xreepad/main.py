@@ -111,6 +111,13 @@ MARKDOWN = (
     .enable("table")
 )
 _TAB_SPAN_PATTERN = re.compile(r'<span class="tab-character">(.*?)</span>', re.DOTALL)
+_TASK_LIST_ITEM_PATTERN = re.compile(
+    r'(<li\b[^>]*>)(\s*(?:<p>)?)\[([ xX])\](?:[ \t]+|(?=</))'
+)
+_TASK_CHECKBOX_PATTERN = re.compile(
+    r'<input\b(?=[^>]*\bdata-task-checkbox=["\']true["\'])([^>]*)>',
+    re.IGNORECASE,
+)
 _VIDEO_ATTACHMENT_LINK_PATTERN = re.compile(
     r'<a href="attachments/([^"/?#<>]+)"(?: title="[^"]*")?>(.*?)</a>',
     re.DOTALL,
@@ -189,6 +196,7 @@ _WHISPER_LANGUAGE_LABELS = {
     "en": "English",
     "id": "Indonesian",
 }
+_ATTACHMENT_SUMMARY_TIMEOUT_SECONDS = 900
 _INLINE_TEXT_LIMIT = 50_000
 _INLINE_CSV_ROW_LIMIT = 100
 _PDF_PREVIEW_IDS = itertools.count()
@@ -291,6 +299,7 @@ def _markdown_to_html(
         marker += "X"
     html = MARKDOWN.render(markdown.replace("\t", marker))
     html = html.replace(marker, '<span class="tab-character">\t</span>')
+    html = _render_task_list_checkboxes(html)
     return _render_document_attachments(
         _render_video_attachments(
             html,
@@ -300,6 +309,35 @@ def _markdown_to_html(
         attachment_summaries,
         attachment_qa_results,
     )
+
+
+def _render_task_list_checkboxes(html: str) -> str:
+    def replace_item(match: re.Match[str]) -> str:
+        item_tag = match.group(1)
+        if re.search(r'\bclass\s*=', item_tag, re.IGNORECASE):
+            item_tag = re.sub(
+                r'\bclass\s*=\s*(["\'])(.*?)\1',
+                lambda class_match: (
+                    f'class={class_match.group(1)}'
+                    f'{class_match.group(2)} task-list-item'
+                    f'{class_match.group(1)}'
+                ),
+                item_tag,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+        else:
+            item_tag = item_tag[:-1] + ' class="task-list-item">'
+        checked = match.group(3).casefold() == "x"
+        checked_attribute = ' checked=""' if checked else ""
+        checkbox = (
+            '<input type="checkbox" class="task-checkbox" '
+            'data-task-checkbox="true" contenteditable="false"'
+            f'{checked_attribute}> '
+        )
+        return item_tag + match.group(2) + checkbox
+
+    return _TASK_LIST_ITEM_PATTERN.sub(replace_item, html)
 
 
 def _attachment_markdown(
@@ -657,6 +695,18 @@ class GfmMarkdownConverter(MarkdownConverter):
         marker = "XREEPADLITERALTABMARKER"
         while marker in html:
             marker += "X"
+        html = _TASK_CHECKBOX_PATTERN.sub(
+            lambda match: (
+                "[x] "
+                if re.search(
+                    r"(?:^|\s)checked(?:\s|=|/|$)",
+                    match.group(1),
+                    re.IGNORECASE,
+                )
+                else "[ ] "
+            ),
+            html,
+        )
         html = _TAB_SPAN_PATTERN.sub(
             lambda match: marker + match.group(1)[1:]
             if match.group(1).startswith(("\t", " "))
@@ -913,7 +963,13 @@ class AttachmentAiWorker(QThread):
     def run(self) -> None:
         started_at = time.perf_counter()
         try:
-            provider = OllamaProvider(self.model)
+            if self.task == "summary":
+                provider = OllamaProvider(
+                    self.model,
+                    timeout_seconds=_ATTACHMENT_SUMMARY_TIMEOUT_SECONDS,
+                )
+            else:
+                provider = OllamaProvider(self.model)
             if self.task == "summary":
                 if self.attachment_path is None:
                     raise ValueError("An attachment is required for a summary.")
@@ -1065,6 +1121,7 @@ class NoteTreeWidget(QTreeWidget):
 
     def __init__(self) -> None:
         super().__init__()
+        self.setIndentation(self.indentation() // 2)
         self._dragged_note_id: str | None = None
 
     def startDrag(self, supported_actions: Qt.DropActions) -> None:
@@ -1351,8 +1408,10 @@ class MainWindow(QMainWindow):
             "format.bulleted_list",
             "format.numbered_list",
             "format.code_block",
+            "format.task_list",
             "insert.link",
             "insert.table",
+            "insert.horizontal_rule",
             "view.markdown",
         )
 
@@ -1378,7 +1437,19 @@ class MainWindow(QMainWindow):
         self.notebook_root.mkdir(parents=True, exist_ok=True)
         default_notebook = self.notebook_root / "My Notebook"
         default_notebook.mkdir(parents=True, exist_ok=True)
-        self._open_notebook(default_notebook, create=True)
+        last_notebook_path = str(
+            self.settings.value("lastNotebookPath", "", type=str)
+        )
+        startup_notebook = Path(last_notebook_path).expanduser() if last_notebook_path else None
+        if (
+            startup_notebook is None
+            or not (startup_notebook / DATABASE_NAME).is_file()
+        ):
+            startup_notebook = default_notebook
+        self._open_notebook(
+            startup_notebook,
+            create=startup_notebook == default_notebook,
+        )
 
     def _create_actions(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
@@ -1439,12 +1510,20 @@ class MainWindow(QMainWindow):
         edit_menu = self.menuBar().addMenu("&Edit")
         edit_menu.addAction(
             self._create_action(
-                "edit.undo", "Undo", self._undo_editor, shortcut="Ctrl+Z"
+                "edit.undo",
+                "Undo",
+                self._undo_editor,
+                shortcut="Ctrl+Z",
+                icon="undo",
             )
         )
         edit_menu.addAction(
             self._create_action(
-                "edit.redo", "Redo", self._redo_editor, shortcut="Ctrl+Y"
+                "edit.redo",
+                "Redo",
+                self._redo_editor,
+                shortcut="Ctrl+Y",
+                icon="redo",
             )
         )
         edit_menu.addSeparator()
@@ -1472,6 +1551,13 @@ class MainWindow(QMainWindow):
                 self._new_note,
                 "Ctrl+N",
                 "note-new",
+            ),
+            (
+                "note.new_from_clipboard",
+                "New Note from Clipboard",
+                self._new_note_from_clipboard,
+                "Ctrl+Shift+V",
+                "note-clipboard",
             ),
             (
                 "note.new_child",
@@ -1538,50 +1624,94 @@ class MainWindow(QMainWindow):
             )
 
         format_menu = self.menuBar().addMenu("F&ormat")
-        for key, text, callback, shortcut in (
+        for key, text, callback, shortcut, icon in (
             (
                 "format.bold",
                 "Bold",
                 lambda: self._apply_editor_command("bold"),
                 "Ctrl+B",
+                "bold",
             ),
             (
                 "format.italic",
                 "Italic",
                 lambda: self._apply_editor_command("italic"),
                 "Ctrl+I",
+                "italic",
             ),
             (
                 "format.strikethrough",
                 "Strikethrough",
                 lambda: self._apply_editor_command("strikeThrough"),
                 None,
+                "strikethrough",
             ),
         ):
             format_menu.addAction(
-                self._create_action(key, text, callback, shortcut=shortcut)
+                self._create_action(
+                    key,
+                    text,
+                    callback,
+                    shortcut=shortcut,
+                    icon=icon,
+                )
             )
         format_menu.addSeparator()
-        for key, text, block in (
-            ("format.heading_1", "Heading 1", "h1"),
-            ("format.heading_2", "Heading 2", "h2"),
-            ("format.quote", "Quote", "blockquote"),
-            ("format.bulleted_list", "Bulleted List", "insertUnorderedList"),
-            ("format.numbered_list", "Numbered List", "insertOrderedList"),
-            ("format.code_block", "Code Block", "pre"),
+        for key, text, block, icon in (
+            ("format.heading_1", "Heading 1", "h1", "heading-1"),
+            ("format.heading_2", "Heading 2", "h2", "heading-2"),
+            ("format.quote", "Quote", "blockquote", "quote"),
+            (
+                "format.bulleted_list",
+                "Bulleted List",
+                "insertUnorderedList",
+                "bulleted-list",
+            ),
+            (
+                "format.numbered_list",
+                "Numbered List",
+                "insertOrderedList",
+                "numbered-list",
+            ),
+            ("format.code_block", "Code Block", "pre", "code-block"),
+            ("format.task_list", "Checklist", "taskList", "checklist"),
         ):
-            if block in {"h1", "h2", "blockquote", "pre"}:
-                callback = lambda command=block: self._apply_editor_block(command)
+            if block in {"h1", "h2", "blockquote", "pre", "taskList"}:
+                callback = lambda _checked=False, command=block: (
+                    self._apply_editor_block(command)
+                )
             else:
-                callback = lambda command=block: self._apply_editor_command(command)
-            format_menu.addAction(self._create_action(key, text, callback))
+                callback = lambda _checked=False, command=block: (
+                    self._apply_editor_command(command)
+                )
+            format_menu.addAction(
+                self._create_action(key, text, callback, icon=icon)
+            )
 
         insert_menu = self.menuBar().addMenu("&Insert")
         insert_menu.addAction(
-            self._create_action("insert.link", "Link...", self._insert_editor_link)
+            self._create_action(
+                "insert.link",
+                "Link...",
+                self._insert_editor_link,
+                icon="link",
+            )
         )
         insert_menu.addAction(
-            self._create_action("insert.table", "Table...", self._insert_editor_table)
+            self._create_action(
+                "insert.table",
+                "Table...",
+                self._insert_editor_table,
+                icon="table",
+            )
+        )
+        insert_menu.addAction(
+            self._create_action(
+                "insert.horizontal_rule",
+                "Horizontal Rule",
+                self._insert_editor_horizontal_rule,
+                icon="horizontal-rule",
+            )
         )
 
         view_menu = self.menuBar().addMenu("&View")
@@ -1589,6 +1719,7 @@ class MainWindow(QMainWindow):
             "view.markdown",
             "Markdown Source Mode",
             self._set_markdown_mode,
+            icon="markdown-source",
         )
         markdown_action.setCheckable(True)
         view_menu.addAction(markdown_action)
@@ -1617,6 +1748,7 @@ class MainWindow(QMainWindow):
         self.note_toolbar.addSeparator()
         for key in (
             "note.new",
+            "note.new_from_clipboard",
             "note.new_child",
             "note.sibling_above",
             "note.sibling_below",
@@ -1633,6 +1765,33 @@ class MainWindow(QMainWindow):
             self.note_toolbar.addAction(self.actions[key])
         self.note_toolbar.addSeparator()
         self.note_toolbar.addAction(self.actions["note.attach"])
+        toolbar_groups = (
+            ("edit.undo", "edit.redo"),
+            (
+                "format.bold",
+                "format.italic",
+                "format.strikethrough",
+            ),
+            (
+                "format.heading_1",
+                "format.heading_2",
+                "format.quote",
+                "format.bulleted_list",
+                "format.numbered_list",
+                "format.code_block",
+                "format.task_list",
+            ),
+            (
+                "insert.horizontal_rule",
+                "insert.table",
+                "insert.link",
+            ),
+            ("view.markdown",),
+        )
+        for group in toolbar_groups:
+            self.note_toolbar.addSeparator()
+            for key in group:
+                self.note_toolbar.addAction(self.actions[key])
 
     def _create_action(
         self,
@@ -1680,6 +1839,9 @@ class MainWindow(QMainWindow):
 
     def _insert_editor_table(self) -> None:
         self.editor.page().runJavaScript("window.insertEditorTable();")
+
+    def _insert_editor_horizontal_rule(self) -> None:
+        self.editor.page().runJavaScript("window.insertEditorHorizontalRule();")
 
     def _set_markdown_mode(self, markdown_mode: bool) -> None:
         self.editor.page().runJavaScript(
@@ -1971,9 +2133,17 @@ class MainWindow(QMainWindow):
         if (
             watched is self.title_edit
             and event.type() == QEvent.Type.KeyPress
-            and event.key() in {Qt.Key.Key_Tab, Qt.Key.Key_Backtab}
+            and event.key()
+            in {
+                Qt.Key.Key_Tab,
+                Qt.Key.Key_Backtab,
+                Qt.Key.Key_Return,
+                Qt.Key.Key_Enter,
+            }
         ):
-            if (
+            if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}:
+                self._focus_editor_body()
+            elif (
                 event.key() == Qt.Key.Key_Backtab
                 or event.modifiers() & Qt.KeyboardModifier.ShiftModifier
             ):
@@ -2098,7 +2268,12 @@ class MainWindow(QMainWindow):
         self.current_note_metadata = {}
         self._attachment_qa_results.clear()
         self._refresh_attachment_list()
-        self._refresh_tree()
+        last_note_id = self._last_active_note_id(path)
+        self._refresh_tree(select_id=last_note_id)
+        if last_note_id is not None and self.store.get_note(last_note_id) is not None:
+            self._select_note(last_note_id)
+        elif last_note_id is not None:
+            self._remember_active_note(None, path)
         base_url = QUrl.fromLocalFile(str(path) + os.sep)
         self._editor_ready = False
         for key in self.editor_action_keys:
@@ -2106,6 +2281,7 @@ class MainWindow(QMainWindow):
         self.editor.setHtml(self._editor_html, base_url)
         self.setWindowTitle(f"XreePad — {path.name}")
         self.statusBar().showMessage(str(path))
+        self.settings.setValue("lastNotebookPath", str(path))
         self._remember_recent_notebook(path)
 
     def _load_recent_notebooks(self) -> list[str]:
@@ -2151,6 +2327,28 @@ class MainWindow(QMainWindow):
         )
         self.settings.setValue("recentNotebooks", recent_paths)
         self._refresh_recent_notebooks()
+
+    def _last_active_note_id(self, notebook_path: Path) -> str | None:
+        note_ids = self.settings.value("lastActiveNotes", {})
+        if not isinstance(note_ids, dict):
+            return None
+        note_id = note_ids.get(str(notebook_path))
+        return note_id if isinstance(note_id, str) and note_id else None
+
+    def _remember_active_note(
+        self, note_id: str | None, notebook_path: Path | None = None
+    ) -> None:
+        path = notebook_path or self.notebook_path
+        if path is None:
+            return
+        note_ids = self.settings.value("lastActiveNotes", {})
+        if not isinstance(note_ids, dict):
+            note_ids = {}
+        if note_id is None:
+            note_ids.pop(str(path), None)
+        else:
+            note_ids[str(path)] = note_id
+        self.settings.setValue("lastActiveNotes", note_ids)
 
     def _refresh_tree(self, select_id: str | None = None) -> None:
         self._loading_tree = True
@@ -2271,6 +2469,7 @@ class MainWindow(QMainWindow):
         self._active_note_generation += 1
         self._attachment_qa_results.clear()
         self.current_note_id = note_id
+        self._remember_active_note(note_id)
         self.current_markdown = str(note["markdown"])
         self.current_note_metadata = dict(note["metadata"])
         self._refresh_attachment_list()
@@ -2316,6 +2515,21 @@ class MainWindow(QMainWindow):
 
     def _new_note(self) -> None:
         self._create_note(parent_id=None)
+
+    def _new_note_from_clipboard(self) -> None:
+        if self.store is None or not self._save_current_note():
+            return
+        text = QApplication.clipboard().text()
+        if not text.strip():
+            self._show_error("The clipboard does not contain any text.")
+            return
+        title = _title_from_pasted_text(text) or "New note"
+        try:
+            note_id = self.store.create_note(title=title, markdown=text)
+        except (ValueError, sqlite3.Error) as error:
+            self._show_error(f"Could not create note from clipboard: {error}")
+            return
+        self._finish_note_creation(note_id)
 
     def _new_child_note(self) -> None:
         self._create_note(parent_id=self.current_note_id)

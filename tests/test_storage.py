@@ -26,6 +26,23 @@ from xreepad.storage import NotebookStore, export_notebook, restore_notebook
 
 
 class NotebookStoreTests(unittest.TestCase):
+    def test_create_note_can_save_markdown_with_its_title(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = NotebookStore(Path(temporary) / "Notebook")
+            markdown = "# Clipboard title\n\nCopied note body"
+
+            note_id = store.create_note(
+                title="Clipboard title",
+                markdown=markdown,
+            )
+            note = store.get_note(note_id)
+
+            if note is None:
+                self.fail("Created note was not found")
+            self.assertEqual(note["title"], "Clipboard title")
+            self.assertEqual(note["markdown"], markdown)
+            store.close()
+
     def test_recent_notebooks_are_valid_deduplicated_and_limited(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -766,7 +783,7 @@ class MarkdownRoundTripTests(unittest.TestCase):
         self.assertIn("- one", result)
         self.assertIn("[link](https://example.com)", result)
 
-    def test_horizontal_rule_toolbar_and_markdown_round_trip(self) -> None:
+    def test_horizontal_rule_action_and_markdown_round_trip(self) -> None:
         editor_html = _load_editor_html()
         markdown = "Before\n\n---\n\nAfter"
         html = MARKDOWN.render(markdown)
@@ -776,7 +793,10 @@ class MarkdownRoundTripTests(unittest.TestCase):
             strip=["script", "style"],
         ).convert(html).strip()
 
-        self.assertIn('id="horizontal-rule-button"', editor_html)
+        self.assertIn(
+            "window.insertEditorHorizontalRule = insertHorizontalRule;",
+            editor_html,
+        )
         self.assertIn('document.execCommand("insertHorizontalRule"', editor_html)
         self.assertIn('source.setRangeText(prefix + "---" + suffix', editor_html)
         self.assertIn("<hr", html)
@@ -816,6 +836,17 @@ class MarkdownRoundTripTests(unittest.TestCase):
             converted,
             "| A | B |\n| --- | --- |\n| x | y |",
         )
+
+    def test_checklist_items_render_and_round_trip_checked_state(self) -> None:
+        markdown = "- [ ] Open item\n- [x] **Completed item**"
+
+        html = _markdown_to_html(markdown)
+        converted = GfmMarkdownConverter(bullets="-").convert(html).strip()
+
+        self.assertIn('type="checkbox" class="task-checkbox"', html)
+        self.assertIn('data-task-checkbox="true"', html)
+        self.assertIn('checked=""', html)
+        self.assertEqual(converted, markdown)
 
 
 class PasteTitleTests(unittest.TestCase):

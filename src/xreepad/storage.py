@@ -274,7 +274,12 @@ class NotebookStore:
             self._set_sibling_order(target_ids, parent["parent_id"])
         return True
 
-    def create_note(self, title: str = "New note", parent_id: str | None = None) -> str:
+    def create_note(
+        self,
+        title: str = "New note",
+        parent_id: str | None = None,
+        markdown: str = "",
+    ) -> str:
         if parent_id is not None and self.get_note(parent_id) is None:
             raise ValueError(f"Parent note does not exist: {parent_id}")
         row = self._connection.execute(
@@ -288,10 +293,12 @@ class NotebookStore:
         note_id = uuid.uuid4().hex
         self._connection.execute(
             """
-            INSERT INTO notes(id, parent_id, title, sort_order, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO notes(
+                id, parent_id, title, markdown, sort_order, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (note_id, parent_id, title, int(row[0]), now, now),
+            (note_id, parent_id, title, markdown, int(row[0]), now, now),
         )
         self._connection.commit()
         return note_id

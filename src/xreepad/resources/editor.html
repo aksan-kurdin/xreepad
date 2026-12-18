@@ -17,18 +17,6 @@
       min-width: 320px;
     }
 
-    .toolbar {
-      position: sticky;
-      top: 0;
-      z-index: 1;
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      padding: 10px 12px;
-      border-bottom: 1px solid #d8dee4;
-      background: #f6f8fa;
-    }
-
     button {
       min-width: 34px;
       min-height: 32px;
@@ -53,16 +41,10 @@
       color: #0969da;
     }
 
-    .separator {
-      width: 1px;
-      margin: 3px 2px;
-      background: #d8dee4;
-    }
-
     #visual, #source {
       box-sizing: border-box;
       width: 100%;
-      min-height: calc(100vh - 60px);
+      min-height: 100vh;
       padding: 8px 26px 48px;
       border: 0;
       outline: 0;
@@ -101,6 +83,16 @@
       padding: 12px;
       border-radius: 6px;
       background: #f6f8fa;
+    }
+
+    #visual .task-list-item {
+      list-style: none;
+    }
+
+    #visual .task-checkbox {
+      margin: 0 0.45em 0 0;
+      vertical-align: middle;
+      cursor: pointer;
     }
 
     #visual table {
@@ -504,27 +496,6 @@
   </style>
 </head>
 <body>
-  <div class="toolbar" role="toolbar" aria-label="Markdown formatting">
-    <button type="button" id="undo-button" title="Undo (Ctrl+Z)" disabled>Undo</button>
-    <button type="button" id="redo-button" title="Redo (Ctrl+Y)" disabled>Redo</button>
-    <span class="separator"></span>
-    <button type="button" data-command="bold" title="Bold (Ctrl+B)"><strong>B</strong></button>
-    <button type="button" data-command="italic" title="Italic (Ctrl+I)"><em>I</em></button>
-    <button type="button" data-command="strikeThrough" title="Strikethrough"><s>S</s></button>
-    <span class="separator"></span>
-    <button type="button" data-block="h1" title="Heading 1">H1</button>
-    <button type="button" data-block="h2" title="Heading 2">H2</button>
-    <button type="button" data-block="blockquote" title="Quote">❝</button>
-    <button type="button" data-command="insertUnorderedList" title="Bulleted list">• List</button>
-    <button type="button" data-command="insertOrderedList" title="Numbered list">1. List</button>
-    <button type="button" data-block="pre" title="Code block">&lt;/&gt;</button>
-    <button type="button" id="horizontal-rule-button"
-      title="Insert horizontal rule" aria-label="Insert horizontal rule">―</button>
-    <button type="button" id="table-button" title="Insert a Markdown table">Table</button>
-    <button type="button" id="link-button" title="Insert link">Link</button>
-    <span class="spacer"></span>
-    <button type="button" id="mode-button" title="Toggle Markdown source">Edit Markdown</button>
-  </div>
   <dialog id="table-dialog">
     <h3>Insert table</h3>
     <div class="table-dialog-fields">
@@ -569,10 +540,6 @@
     let pdfPreviewTimer = null;
     const visual = document.getElementById("visual");
     const source = document.getElementById("source");
-    const modeButton = document.getElementById("mode-button");
-    const undoButton = document.getElementById("undo-button");
-    const redoButton = document.getElementById("redo-button");
-    const tableButton = document.getElementById("table-button");
     const tableDialog = document.getElementById("table-dialog");
     const tableRows = document.getElementById("table-rows");
     const tableColumns = document.getElementById("table-columns");
@@ -967,8 +934,6 @@
       mode = nextMode;
       if (mode === "source") stopVideoPreview();
       document.body.classList.toggle("source-mode", mode === "source");
-      modeButton.classList.toggle("active", mode === "source");
-      modeButton.textContent = mode === "source" ? "Visual" : "Edit Markdown";
       if (bridge) bridge.editorModeChanged(mode === "source");
       if (mode === "source") {
         source.focus();
@@ -1096,8 +1061,6 @@
     function updateHistoryButtons() {
       const canUndo = historyIndex > 0;
       const canRedo = historyIndex >= 0 && historyIndex < history.length - 1;
-      undoButton.disabled = !canUndo;
-      redoButton.disabled = !canRedo;
       if (bridge) bridge.editorHistoryChanged(canUndo, canRedo);
     }
 
@@ -1224,10 +1187,6 @@
           restoreVisualSelection(selectionPosition);
         });
       }
-    }
-
-    function toggleMode() {
-      switchMode(mode === "visual" ? "source" : "visual");
     }
 
     function saveTableSelection(event) {
@@ -1666,6 +1625,37 @@
       emitChange();
     }
 
+    function prefixSourceTaskLines() {
+      const start = source.selectionStart;
+      const end = source.selectionEnd;
+      const lineStart = source.value.lastIndexOf("\n", start - 1) + 1;
+      const nextLineBreak = source.value.indexOf("\n", end);
+      const lineEnd = nextLineBreak < 0 ? source.value.length : nextLineBreak;
+      const selected = source.value.slice(lineStart, lineEnd);
+      const taskPrefix = /^\s*[-*+]\s+\[[ xX]\]\s+/;
+      const removeTaskPrefix = selected.split("\n").some(function(line) {
+        return taskPrefix.test(line);
+      });
+      const updated = selected.split("\n").map(function(line) {
+        if (removeTaskPrefix) {
+          const taskItem = line.match(/^(\s*)[-*+]\s+\[[ xX]\]\s+(.*)$/);
+          return taskItem ? taskItem[1] + "- " + taskItem[2] : line;
+        }
+        const listItem = line.match(/^(\s*)(?:[-*+]|\d+[.)])\s+(.*)$/);
+        if (listItem) return listItem[1] + "- [ ] " + listItem[2];
+        const indentation = line.match(/^\s*/)[0];
+        return indentation + "- [ ] " + line.slice(indentation.length);
+      }).join("\n");
+      source.setRangeText(
+        updated,
+        lineStart,
+        lineEnd,
+        start === end ? "end" : "select"
+      );
+      source.focus();
+      emitChange();
+    }
+
     function applySourceCommand(command) {
       const wrappers = {
         bold: ["**", "**"],
@@ -1698,12 +1688,79 @@
         else if (block === "h2") prefixSourceLines("## ");
         else if (block === "blockquote") prefixSourceLines("> ");
         else if (block === "pre") replaceSourceSelection("```\n", "\n```");
+        else if (block === "taskList") prefixSourceTaskLines();
         return;
       }
       visual.focus();
-      document.execCommand("formatBlock", false, block);
+      if (block === "taskList") {
+        applyVisualTaskList();
+      } else {
+        document.execCommand("formatBlock", false, block);
+      }
       visualDirty = true;
       emitChange();
+    }
+
+    function applyVisualTaskList() {
+      let selection = window.getSelection();
+      if (!selection || !selection.rangeCount) return;
+      let range = selection.getRangeAt(0);
+      let anchor = selection.anchorNode;
+      let anchorElement = anchor && (
+        anchor.nodeType === Node.ELEMENT_NODE ? anchor : anchor.parentElement
+      );
+      let activeItem = anchorElement && anchorElement.closest("li");
+      if (!activeItem || !visual.contains(activeItem)) {
+        document.execCommand("insertUnorderedList", false, null);
+        selection = window.getSelection();
+        if (!selection || !selection.rangeCount) return;
+        range = selection.getRangeAt(0);
+        anchor = selection.anchorNode;
+        anchorElement = anchor && (
+          anchor.nodeType === Node.ELEMENT_NODE ? anchor : anchor.parentElement
+        );
+        activeItem = anchorElement && anchorElement.closest("li");
+      }
+      if (!activeItem || !visual.contains(activeItem)) return;
+
+      const items = Array.from(visual.querySelectorAll("li")).filter(function(item) {
+        return item === activeItem || range.intersectsNode(item);
+      });
+      const removeTaskMarkers = Boolean(
+        activeItem.querySelector("input.task-checkbox")
+      );
+      items.forEach(function(item) {
+        const checkbox = item.querySelector("input.task-checkbox");
+        if (removeTaskMarkers) {
+          if (!checkbox) return;
+          if (
+            checkbox.nextSibling &&
+            checkbox.nextSibling.nodeType === Node.TEXT_NODE
+          ) {
+            checkbox.nextSibling.textContent =
+              checkbox.nextSibling.textContent.replace(/^\s/, "");
+          }
+          checkbox.remove();
+          item.classList.remove("task-list-item");
+          return;
+        }
+        if (checkbox) return;
+        const paragraph = item.firstElementChild &&
+          item.firstElementChild.tagName === "P"
+          ? item.firstElementChild
+          : item;
+        const taskCheckbox = document.createElement("input");
+        taskCheckbox.type = "checkbox";
+        taskCheckbox.className = "task-checkbox";
+        taskCheckbox.dataset.taskCheckbox = "true";
+        taskCheckbox.contentEditable = "false";
+        paragraph.insertBefore(taskCheckbox, paragraph.firstChild);
+        paragraph.insertBefore(
+          document.createTextNode(" "),
+          taskCheckbox.nextSibling
+        );
+        item.classList.add("task-list-item");
+      });
     }
 
     function insertHorizontalRule() {
@@ -1745,12 +1802,6 @@
       });
     });
 
-    document.getElementById("horizontal-rule-button")
-      .addEventListener("mousedown", function(event) {
-        event.preventDefault();
-        insertHorizontalRule();
-      });
-
     function insertEditorLink() {
       const url = window.prompt("Enter a link URL");
       if (!url) return;
@@ -1767,11 +1818,6 @@
       }
     }
 
-    document.getElementById("link-button").addEventListener("mousedown", function(event) {
-      event.preventDefault();
-      insertEditorLink();
-    });
-
     function openTableDialog() {
       tableWasInserted = false;
       tableDialog.showModal();
@@ -1783,8 +1829,6 @@
       openTableDialog();
     }
 
-    tableButton.addEventListener("mousedown", saveTableSelection);
-    tableButton.addEventListener("click", openTableDialog);
     document.getElementById("cancel-table").addEventListener("click", function() {
       tableDialog.close();
     });
@@ -1804,13 +1848,6 @@
       if (!tableWasInserted) restoreTableSelection();
     });
 
-    modeButton.addEventListener("click", toggleMode);
-    undoButton.addEventListener("click", function() {
-      requestHistoryMove(-1);
-    });
-    redoButton.addEventListener("click", function() {
-      requestHistoryMove(1);
-    });
     visual.addEventListener("input", function(event) {
       if (event.target.closest(".attachment-qa-input")) return;
       emitChange();
@@ -1818,6 +1855,13 @@
     visual.addEventListener("input", function(event) {
       if (event.target.closest(".attachment-qa-input")) return;
       visualDirty = true;
+    });
+    visual.addEventListener("change", function(event) {
+      const checkbox = event.target.closest("input.task-checkbox");
+      if (!checkbox || !visual.contains(checkbox)) return;
+      checkbox.toggleAttribute("checked", checkbox.checked);
+      visualDirty = true;
+      emitChange();
     });
     source.addEventListener("input", emitChange);
     function handlePaste(event) {
@@ -2139,6 +2183,7 @@
     window.applyEditorBlock = applyBlock;
     window.insertEditorLink = insertEditorLink;
     window.insertEditorTable = insertEditorTable;
+    window.insertEditorHorizontalRule = insertHorizontalRule;
     window.setMarkdownSourceMode = function(enabled) {
       switchMode(enabled ? "source" : "visual");
     };

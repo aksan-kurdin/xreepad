@@ -67,7 +67,7 @@ class AttachmentQuestionWorkerTests(unittest.TestCase):
                 "xreepad.main.time.perf_counter",
                 side_effect=[10.0, 10.0, 10.5, 10.5, 12.0, 12.34],
             ),
-            patch("xreepad.main.OllamaProvider"),
+            patch("xreepad.main.OllamaProvider") as provider_type,
             patch(
                 "xreepad.main.extract_attachment_text",
                 return_value=[AttachmentTextSegment("Transcript", "time", 0, 1)],
@@ -76,6 +76,10 @@ class AttachmentQuestionWorkerTests(unittest.TestCase):
         ):
             worker.run()
 
+        provider_type.assert_called_once_with(
+            "qwen3:4b",
+            timeout_seconds=900,
+        )
         self.assertEqual(summary_ready.call_args.args[-1], (
             "Time taken: 2.3 seconds (extraction: 0.5 seconds; "
             "Ollama: 1.5 seconds)\n\nVideo summary"

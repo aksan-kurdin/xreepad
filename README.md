@@ -5,17 +5,20 @@ XreePad is a local-first desktop notes app with a hierarchical notebook tree and
 The current first slice includes:
 
 - Multiple notebooks, each stored in its own folder with a SQLite database and `attachments` directory.
+- Reopens the last used notebook with the last active note selected.
 - Nested notes, title editing, note deletion, and autosave.
+- Create a note from clipboard text with **Notes > New Note from Clipboard** or Ctrl+Shift+V; the first non-empty line becomes the title.
 - English File, Edit, Notes, Format, Insert, and View menus for notebook and editor actions.
-- An icon-only main toolbar for notebook and note operations, with English tooltips.
-- A WYSIWYG editor with Markdown toolbar actions and an **Edit Markdown** mode.
+- A main toolbar for notebook, note, and editor formatting actions, with English tooltips.
+- A WYSIWYG editor with an **Edit Markdown** mode.
+- Checklist formatting from the Format menu or toolbar, with clickable Visual checkboxes saved as standard Markdown task-list items (`- [ ]` and `- [x]`).
 - GFM pipe tables with an insert-table dialog, editable visual cells, keyboard
   cell navigation, draggable/numeric column sizing, and context-menu column
   insertion. Visual column widths are saved per note as XreePad metadata and
   are not added to exported Markdown.
 - Editor undo/redo with toolbar buttons, Ctrl+Z/Ctrl+Y shortcuts, and up to 100 history states per note retained across note and editor-mode switches while the notebook is open.
 - Pasting multiline or long text into a blank "New note" can set its title from the first non-empty line while keeping the pasted body unchanged.
-- Keyboard navigation: Tab from the tree or title opens the active editor; Ctrl+Tab switches between the tree and editor; F2 from the editor focuses and selects the title; Tab/Shift+Tab insert/remove literal tab indentation.
+- Keyboard navigation: Tab from the tree or title and Enter from the title open the active editor; Ctrl+Tab switches between the tree and editor; F2 from the editor focuses and selects the title; Tab/Shift+Tab insert/remove literal tab indentation.
 - Visual table navigation: Up/Down moves between rows; Left/Right moves between cells at the start/end of cell text; Tab/Shift+Tab moves across cells, with Tab adding a row at the end.
 - Tree shortcuts: Insert adds a child; Enter adds a sibling below; Shift+Enter adds a sibling above; Ctrl+Up/Down moves a node; Ctrl+Left/Right outdents/indents it.
 - Tree drag-and-drop: drop onto a note to make it a child; drop above or below a note to insert it as a sibling; drop on empty tree space to move it to the end of the root level.
