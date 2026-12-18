@@ -198,6 +198,71 @@ class NotebookStoreTests(unittest.TestCase):
             "[notes.txt](attachments/stored.txt)",
         )
 
+    def test_attached_images_render_inline_and_fit_the_note_width(self) -> None:
+        image_html = _markdown_to_html("![photo](attachments/photo.png)")
+        editor_html = _load_editor_html()
+        image_rule = re.search(r"#visual img\s*\{([^}]+)\}", editor_html)
+
+        self.assertRegex(
+            image_html,
+            r'<img\b[^>]*src="attachments/photo\.png"[^>]*>',
+        )
+        self.assertIsNotNone(image_rule)
+        self.assertRegex(image_rule.group(1), r"max-width:\s*100%")
+        self.assertRegex(image_rule.group(1), r"height:\s*auto")
+
+    def test_attached_images_are_framed_resizable_and_round_trip(self) -> None:
+        markdown = "![photo](attachments/photo.png)"
+        html = _markdown_to_html(
+            markdown,
+            image_widths={"photo.png": 320},
+        )
+        editor_html = _load_editor_html()
+        window = MainWindow.__new__(MainWindow)
+
+        self.assertIn(
+            '<span class="note-image-wrapper" contenteditable="false" '
+            'data-attachment-name="photo.png">',
+            html,
+        )
+        self.assertIn('style="width: 320px;"', html)
+        self.assertIn('class="note-image-resize-handle"', html)
+        self.assertIn("height: auto;", editor_html)
+        self.assertIn("image.style.height = \"auto\";", editor_html)
+        self.assertIn("bridge.imageWidthChanged", editor_html)
+        self.assertEqual(window._html_to_markdown(html), markdown)
+
+    def test_audio_attachments_have_inline_controls_and_round_trip(self) -> None:
+        window = MainWindow.__new__(MainWindow)
+        for suffix, mime_type in (
+            (".aac", "audio/aac"),
+            (".flac", "audio/flac"),
+            (".m4a", "audio/mp4"),
+            (".mp3", "audio/mpeg"),
+            (".oga", "audio/ogg"),
+            (".ogg", "audio/ogg"),
+            (".opus", "audio/ogg; codecs=opus"),
+            (".wav", "audio/wav"),
+            (".wma", "audio/x-ms-wma"),
+        ):
+            with self.subTest(suffix=suffix):
+                markdown = f"[recording{suffix}](attachments/recording{suffix})"
+                audio_html = _markdown_to_html(markdown)
+
+                self.assertIn(
+                    '<span class="document-attachment document-audio" ',
+                    audio_html,
+                )
+                self.assertIn('<audio controls preload="metadata">', audio_html)
+                self.assertIn(f'type="{mime_type}"', audio_html)
+                self.assertIn(
+                    '<a class="attachment-external-open" '
+                    f'href="attachments/recording{suffix}">',
+                    audio_html,
+                )
+                self.assertNotIn('class="video-attachment"', audio_html)
+                self.assertEqual(window._html_to_markdown(audio_html), markdown)
+
     def test_attachment_link_opens_external_app_instead_of_preview_dialog(self) -> None:
         window = MainWindow.__new__(MainWindow)
         store = Mock()
@@ -300,9 +365,14 @@ class NotebookStoreTests(unittest.TestCase):
             video_html,
         )
         self.assertIn(
-            '</a></span><button class="attachment-summary-generate" '
+            '<span class="attachment-actions"><a class="video-external-open '
+            'attachment-external-open" href="attachments/recording.webm">'
+            'Open with system app</a><button class="attachment-summary-generate" '
             'data-attachment-path="attachments/recording.webm" '
-            'data-has-summary="false" type="button">Generate summary</button>',
+            'data-has-summary="false" type="button">Generate summary</button>'
+            '<button class="attachment-hide" '
+            'data-attachment-name="recording.webm" '
+            'data-display-mode="hidden" type="button">Hide</button></span>',
             video_html,
         )
         self.assertIn(
@@ -324,7 +394,8 @@ class NotebookStoreTests(unittest.TestCase):
             video_html,
         )
         self.assertIn(
-            '<a class="video-external-open" href="attachments/recording.webm">'
+            '<a class="video-external-open attachment-external-open" '
+            'href="attachments/recording.webm">'
             "Open with system app</a>",
             video_html,
         )
@@ -345,6 +416,8 @@ class NotebookStoreTests(unittest.TestCase):
 
         for original_markdown in (
             "[sample.mp4](attachments/sample.mp4)",
+            "[sample.mp3](attachments/sample.mp3)",
+            "[sample.ogg](attachments/sample.ogg)",
             "[report.pdf](attachments/report.pdf)",
             "[notes.txt](attachments/notes.txt)",
             "[data.csv](attachments/data.csv)",
@@ -359,6 +432,75 @@ class NotebookStoreTests(unittest.TestCase):
             self.assertEqual(round_trip.count("attachments/"), 1)
             self.assertNotIn("\u200b", round_trip)
 
+    def test_attachment_display_modes_round_trip_without_changing_markdown(self) -> None:
+        window = MainWindow.__new__(MainWindow)
+        cases = (
+            (
+                "![photo](attachments/photo.png)",
+                {"photo.png": "icon"},
+                'class="hidden-attachment"',
+            ),
+            (
+                "![photo](attachments/photo.png)",
+                {"photo.png": "external"},
+                'class="hidden-attachment"',
+            ),
+            (
+                "[report.pdf](attachments/report.pdf)",
+                {"report.pdf": "external"},
+                'class="hidden-attachment"',
+            ),
+            (
+                "[report.pdf](attachments/report.pdf)",
+                {"report.pdf": "icon"},
+                'class="hidden-attachment"',
+            ),
+        )
+
+        for original_markdown, display_modes, expected_html in cases:
+            with self.subTest(display_modes=display_modes):
+                rendered = _markdown_to_html(
+                    original_markdown,
+                    attachment_display_modes=display_modes,
+                )
+
+                self.assertIn(expected_html, rendered)
+                self.assertEqual(
+                    window._html_to_markdown(rendered),
+                    original_markdown,
+                )
+
+    def test_attachment_preview_controls_are_ordered_and_hide_round_trips(self) -> None:
+        window = MainWindow.__new__(MainWindow)
+        original_markdown = "[sample.mp4](attachments/sample.mp4)"
+        inline_html = _markdown_to_html(original_markdown)
+        hidden_html = _markdown_to_html(
+            original_markdown,
+            attachment_display_modes={"sample.mp4": "hidden"},
+        )
+
+        self.assertLess(
+            inline_html.index("Open with system app"),
+            inline_html.index("Generate summary"),
+        )
+        self.assertLess(
+            inline_html.index("Generate summary"),
+            inline_html.index(">Hide</button>"),
+        )
+        self.assertIn('class="video-attachment-title"', inline_html)
+        self.assertNotIn('class="video-attachment-name"', inline_html)
+        self.assertIn(
+            'class="attachment-external-open attachment-hidden-open"',
+            hidden_html,
+        )
+        self.assertIn(
+            '<span class="hidden-attachment-name">sample.mp4</span>',
+            hidden_html,
+        )
+        self.assertIn('class="attachment-show-inline"', hidden_html)
+        self.assertNotIn('class="video-attachment"', hidden_html)
+        self.assertEqual(window._html_to_markdown(hidden_html), original_markdown)
+
     def test_playing_video_preview_round_trips_as_one_attachment_link(self) -> None:
         window = MainWindow.__new__(MainWindow)
         original_markdown = "[sample.mp4](attachments/sample.mp4)"
@@ -368,6 +510,23 @@ class NotebookStoreTests(unittest.TestCase):
         )
 
         self.assertEqual(window._html_to_markdown(preview_html), original_markdown)
+
+    def test_attachment_previews_round_trip_after_browser_normalizes_hidden(self) -> None:
+        window = MainWindow.__new__(MainWindow)
+        for original_markdown in (
+            "[sample.mp4](attachments/sample.mp4)",
+            "[sample.pdf](attachments/sample.pdf)",
+        ):
+            with self.subTest(markdown=original_markdown):
+                browser_html = _markdown_to_html(original_markdown).replace(
+                    " hidden>",
+                    ' hidden="">',
+                )
+
+                self.assertEqual(
+                    window._html_to_markdown(browser_html),
+                    original_markdown,
+                )
 
     def test_video_preview_starts_overlay_at_editor_coordinates(self) -> None:
         window = MainWindow.__new__(MainWindow)

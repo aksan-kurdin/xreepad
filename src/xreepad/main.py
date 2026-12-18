@@ -14,6 +14,7 @@ import zipfile
 from dataclasses import replace
 from html import escape, unescape
 from importlib import import_module
+from importlib.resources import files as package_files
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlparse
@@ -75,10 +76,12 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
+    QTextBrowser,
 )
 from markdown_it import MarkdownIt
 from markdownify import MarkdownConverter
 
+from xreepad import __version__
 from xreepad.ai_providers import LocalModelProviderError, OllamaProvider
 from xreepad.attachment_question import (
     AttachmentQuestionAnswer,
@@ -118,6 +121,40 @@ _TASK_CHECKBOX_PATTERN = re.compile(
     r'<input\b(?=[^>]*\bdata-task-checkbox=["\']true["\'])([^>]*)>',
     re.IGNORECASE,
 )
+_NOTE_IMAGE_TAG_PATTERN = re.compile(r"<img\b([^>]*?)(?:\s*/)?\s*>", re.IGNORECASE)
+_NOTE_IMAGE_SOURCE_PATTERN = re.compile(
+    r'\bsrc="attachments/([A-Za-z0-9][A-Za-z0-9._-]*)"',
+    re.IGNORECASE,
+)
+_NOTE_IMAGE_WRAPPER_PATTERN = re.compile(
+    r'<span class="note-image-wrapper" contenteditable="false" '
+    r'data-attachment-name="[A-Za-z0-9][A-Za-z0-9._-]*">'
+    r'<span class="note-image-visual">(<img\b[^>]*>)'
+    r'<span class="note-image-resize-handle"[^>]*></span></span>'
+    r'<span class="attachment-actions">.*?</span></span>',
+    re.DOTALL,
+)
+_HIDDEN_ATTACHMENT_HTML_PATTERN = re.compile(
+    r'<span class="hidden-attachment" contenteditable="false" '
+    r'data-attachment-path="(attachments/[A-Za-z0-9][A-Za-z0-9._-]*)" '
+    r'data-markdown-label="([^"]*)" data-markdown-image="(true|false)">'
+    r'.*?<span class="hidden-attachment-name">.*?</span>'
+    r'(?:<button class="attachment-show-inline".*?</button>)?</span>',
+    re.DOTALL,
+)
+_IMAGE_ATTACHMENT_ICON_HTML_PATTERN = re.compile(
+    r'<a class="image-attachment-icon" '
+    r'href="(attachments/[A-Za-z0-9][A-Za-z0-9._-]*)" '
+    r'data-markdown-label="([^"]*)">.*?</a>',
+    re.DOTALL,
+)
+_EXTERNAL_ATTACHMENT_HTML_PATTERN = re.compile(
+    r'<span class="external-attachment" contenteditable="false" '
+    r'data-attachment-path="(attachments/[A-Za-z0-9][A-Za-z0-9._-]*)" '
+    r'data-markdown-label="([^"]*)" data-markdown-image="(true|false)">'
+    r'<a class="attachment-external-open" href="\1">.*?</a></span>',
+    re.DOTALL,
+)
 _VIDEO_ATTACHMENT_LINK_PATTERN = re.compile(
     r'<a href="attachments/([^"/?#<>]+)"(?: title="[^"]*")?>(.*?)</a>',
     re.DOTALL,
@@ -126,20 +163,24 @@ _VIDEO_ATTACHMENT_HTML_PATTERN = re.compile(
     r'<span class="video-attachment(?: video-playing)?" contenteditable="false" '
     r'data-attachment-path="(attachments/[A-Za-z0-9][A-Za-z0-9._-]*)" '
     r'data-markdown-label="([^"]*)">.*?'
-    r'<a class="video-external-open" href="\1">Open with system app</a>'
-    r'</span>'
+    r'<span class="attachment-actions">'
+    r'<a class="video-external-open(?: attachment-external-open)?" '
+    r'href="\1">Open with system app</a>'
     r'<button class="attachment-summary-generate" '
     r'data-attachment-path="\1" data-has-summary="(?:true|false)" '
     r'type="button">(?:Generate summary|Regenerate summary|Generating\.\.\.)'
     r'</button>'
-    r'<span class="attachment-summary-status"(?: hidden)?>(.*?)</span>'
+    r'<button class="attachment-hide" '
+    r'data-attachment-name="[A-Za-z0-9][A-Za-z0-9._-]*" '
+    r'data-display-mode="hidden" type="button">Hide</button></span>'
+    r'<span class="attachment-summary-status"(?: hidden(?:="[^"]*")?)?>(.*?)</span>'
     r'(?:<span class="attachment-summary-box">.*?</span>)?'
     r'<span class="attachment-qa-panel">'
     r'<textarea class="attachment-qa-input" '
     r'placeholder="Ask about this attachment..."></textarea>'
     r'<button class="attachment-qa-ask" '
     r'data-attachment-path="\1" type="button">(?:Ask|Answering\.\.\.)</button>'
-    r'<span class="attachment-qa-status"(?: hidden)?>(.*?)</span>'
+    r'<span class="attachment-qa-status"(?: hidden(?:="[^"]*")?)?>(.*?)</span>'
     r'(?:<span class="attachment-qa-result">.*?</span>)?</span></span>',
     re.DOTALL,
 )
@@ -148,20 +189,23 @@ _DOCUMENT_ATTACHMENT_HTML_PATTERN = re.compile(
     r'contenteditable="false" '
     r'data-attachment-path="(attachments/[A-Za-z0-9][A-Za-z0-9._-]*)" '
     r'data-markdown-label="([^"]*)">.*?'
+    r'<span class="attachment-actions">'
     r'<a class="attachment-external-open" href="\1">Open with system app</a>'
-    r'</span>'
     r'<button class="attachment-summary-generate" '
     r'data-attachment-path="\1" data-has-summary="(?:true|false)" '
     r'type="button">(?:Generate summary|Regenerate summary|Generating\.\.\.)'
     r'</button>'
-    r'<span class="attachment-summary-status"(?: hidden)?>(.*?)</span>'
+    r'<button class="attachment-hide" '
+    r'data-attachment-name="[A-Za-z0-9][A-Za-z0-9._-]*" '
+    r'data-display-mode="hidden" type="button">Hide</button></span>'
+    r'<span class="attachment-summary-status"(?: hidden(?:="[^"]*")?)?>(.*?)</span>'
     r'(?:<span class="attachment-summary-box">.*?</span>)?'
     r'<span class="attachment-qa-panel">'
     r'<textarea class="attachment-qa-input" '
     r'placeholder="Ask about this attachment..."></textarea>'
     r'<button class="attachment-qa-ask" '
     r'data-attachment-path="\1" type="button">(?:Ask|Answering\.\.\.)</button>'
-    r'<span class="attachment-qa-status"(?: hidden)?>(.*?)</span>'
+    r'<span class="attachment-qa-status"(?: hidden(?:="[^"]*")?)?>(.*?)</span>'
     r'(?:<span class="attachment-qa-result">.*?</span>)?</span></span>',
     re.DOTALL,
 )
@@ -187,7 +231,17 @@ _VIDEO_MIME_TYPES = {
     ".m4v": "video/mp4",
     ".webm": "video/webm",
     ".ogv": "video/ogg",
-    ".ogg": "video/ogg",
+}
+_AUDIO_MIME_TYPES = {
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".oga": "audio/ogg",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg; codecs=opus",
+    ".wav": "audio/wav",
+    ".wma": "audio/x-ms-wma",
 }
 _DOCUMENT_PREVIEW_SUFFIXES = {".pdf", ".txt", ".csv", ".md", ".markdown"}
 _AI_ATTACHMENT_SUFFIXES = _DOCUMENT_PREVIEW_SUFFIXES | MEDIA_ATTACHMENT_SUFFIXES
@@ -293,6 +347,8 @@ def _markdown_to_html(
     markdown: str,
     attachment_summaries: dict[str, str] | None = None,
     attachment_qa_results: dict[str, AttachmentQuestionAnswer] | None = None,
+    image_widths: object = None,
+    attachment_display_modes: object = None,
 ) -> str:
     marker = "XREEPADLITERALTABMARKER"
     while marker in markdown:
@@ -300,15 +356,180 @@ def _markdown_to_html(
     html = MARKDOWN.render(markdown.replace("\t", marker))
     html = html.replace(marker, '<span class="tab-character">\t</span>')
     html = _render_task_list_checkboxes(html)
+    display_modes = _validated_attachment_display_modes(
+        attachment_display_modes
+    )
+    html = _render_resizable_attachment_images(
+        html,
+        _validated_image_widths(image_widths),
+        display_modes,
+    )
     return _render_document_attachments(
         _render_video_attachments(
             html,
             attachment_summaries,
             attachment_qa_results,
+            display_modes,
         ),
         attachment_summaries,
         attachment_qa_results,
+        display_modes,
     )
+
+
+def _validated_image_widths(value: object) -> dict[str, int]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("Image width metadata must be an object.")
+    widths: dict[str, int] = {}
+    for stored_name, width in value.items():
+        if (
+            not isinstance(stored_name, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", stored_name)
+            or type(width) is not int
+            or not 48 <= width <= 10_000
+        ):
+            raise ValueError("Image width metadata contains invalid dimensions.")
+        widths[stored_name] = width
+    return widths
+
+
+def _validated_attachment_display_modes(value: object) -> dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("Attachment display mode metadata must be an object.")
+    modes: dict[str, str] = {}
+    for stored_name, mode in value.items():
+        if (
+            not isinstance(stored_name, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", stored_name)
+            or not isinstance(mode, str)
+            or mode not in {"icon", "inline", "external", "hidden"}
+        ):
+            raise ValueError("Attachment display mode metadata is invalid.")
+        modes[stored_name] = mode
+    return modes
+
+
+def _supports_inline_attachment(stored_name: str, content_type: str) -> bool:
+    return content_type.startswith("image/") or (
+        Path(stored_name).suffix.casefold()
+        in (
+            set(_VIDEO_MIME_TYPES)
+            | set(_AUDIO_MIME_TYPES)
+            | _DOCUMENT_PREVIEW_SUFFIXES
+        )
+    )
+
+
+def _attachment_hide_button(stored_name: str) -> str:
+    return (
+        f'<button class="attachment-hide" data-attachment-name="{stored_name}" '
+        'data-display-mode="hidden" type="button">Hide</button>'
+    )
+
+
+def _attachment_action_row(
+    stored_name: str,
+    source: str,
+    external_link_class: str,
+    summary_button: str = "",
+) -> str:
+    return (
+        '<span class="attachment-actions">'
+        f'<a class="{external_link_class}" href="{source}">'
+        "Open with system app"
+        "</a>"
+        f"{summary_button}"
+        f"{_attachment_hide_button(stored_name)}"
+        "</span>"
+    )
+
+
+def _render_hidden_attachment(
+    stored_name: str,
+    markdown_label: str,
+    *,
+    is_image: bool = False,
+    can_show_inline: bool,
+) -> str:
+    source = f"{ATTACHMENTS_DIRECTORY}/{stored_name}"
+    decoded_label = unescape(markdown_label)
+    visible_label = re.sub(r"<[^>]*>", "", decoded_label)
+    if not visible_label:
+        visible_label = stored_name
+    show_button = (
+        f'<button class="attachment-show-inline" '
+        f'data-attachment-name="{stored_name}" data-display-mode="inline" '
+        'type="button" aria-label="Show inline preview" '
+        'title="Show inline preview">'
+        '<svg viewBox="0 0 24 24" aria-hidden="true">'
+        '<path d="M2 12s3.7-7 10-7 10 7 10 7-3.7 7-10 7-10-7-10-7z"></path>'
+        '<circle cx="12" cy="12" r="3"></circle>'
+        "</svg></button>"
+        if can_show_inline
+        else ""
+    )
+    return (
+        '<span class="attachment-caret-slot" contenteditable="true">&#8203;</span>'
+        '<span class="hidden-attachment" contenteditable="false" '
+        f'data-attachment-path="{source}" '
+        f'data-markdown-label="{escape(decoded_label, quote=True)}" '
+        f'data-markdown-image="{str(is_image).lower()}">'
+        f'<a class="attachment-external-open attachment-hidden-open" '
+        f'href="{source}" aria-label="Open {escape(visible_label, quote=True)} '
+        'with system app"></a>'
+        f'<span class="hidden-attachment-name">{escape(visible_label)}</span>'
+        f"{show_button}</span>"
+        '<span class="attachment-caret-slot" contenteditable="true">&#8203;</span>'
+    )
+
+
+def _render_resizable_attachment_images(
+    html: str,
+    image_widths: dict[str, int],
+    display_modes: dict[str, str] | None = None,
+) -> str:
+    display_modes = display_modes or {}
+
+    def replace_image(match: re.Match[str]) -> str:
+        attributes = match.group(1).rstrip().rstrip("/")
+        source_match = _NOTE_IMAGE_SOURCE_PATTERN.search(attributes)
+        if source_match is None:
+            return match.group(0)
+        stored_name = source_match.group(1)
+        mode = display_modes.get(stored_name, "inline")
+        alt_match = re.search(r'\balt="([^"]*)"', attributes)
+        label = unescape(alt_match.group(1)) if alt_match else stored_name
+        if mode in {"icon", "external", "hidden"}:
+            return _render_hidden_attachment(
+                stored_name,
+                escape(label, quote=True),
+                is_image=True,
+                can_show_inline=True,
+            )
+        width = image_widths.get(stored_name)
+        width_style = f' style="width: {width}px;"' if width is not None else ""
+        image = f"<img{attributes}{width_style} />"
+        source = f"{ATTACHMENTS_DIRECTORY}/{stored_name}"
+        actions = _attachment_action_row(
+            stored_name,
+            source,
+            "attachment-external-open",
+        )
+        return (
+            '<span class="note-image-wrapper" contenteditable="false" '
+            f'data-attachment-name="{stored_name}">'
+            f'<span class="note-image-visual">{image}'
+            '<span class="note-image-resize-handle" '
+            'aria-label="Resize image"></span></span>'
+            f"{actions}"
+            "</span>"
+        )
+
+    return _NOTE_IMAGE_TAG_PATTERN.sub(replace_image, html)
 
 
 def _render_task_list_checkboxes(html: str) -> str:
@@ -355,6 +576,7 @@ def _attachment_ai_controls(
     source: str,
     attachment_summaries: dict[str, str],
     attachment_qa_results: dict[str, AttachmentQuestionAnswer],
+    external_link_class: str,
 ) -> str:
     summary = attachment_summaries.get(filename)
     if summary is not None and not isinstance(summary, str):
@@ -389,13 +611,22 @@ def _attachment_ai_controls(
             f"Answer: {escape(qa_result.answer)}"
             "</span>"
         )
-    return (
+    summary_button = (
         f'<button class="attachment-summary-generate" '
         f'data-attachment-path="{source}" '
         f'data-has-summary="{str(has_summary).lower()}" type="button">'
         f'{"Regenerate" if has_summary else "Generate"} summary'
         "</button>"
-        '<span class="attachment-summary-status" hidden></span>'
+    )
+    action_row = _attachment_action_row(
+        filename,
+        source,
+        external_link_class,
+        summary_button,
+    )
+    return (
+        action_row
+        + '<span class="attachment-summary-status" hidden></span>'
         f"{summary_markup}"
         '<span class="attachment-qa-panel">'
         '<textarea class="attachment-qa-input" '
@@ -411,9 +642,11 @@ def _render_video_attachments(
     html: str,
     attachment_summaries: dict[str, str] | None = None,
     attachment_qa_results: dict[str, AttachmentQuestionAnswer] | None = None,
+    display_modes: dict[str, str] | None = None,
 ) -> str:
     attachment_summaries = attachment_summaries or {}
     attachment_qa_results = attachment_qa_results or {}
+    display_modes = display_modes or {}
 
     def replace_link(match: re.Match[str]) -> str:
         filename = match.group(1)
@@ -422,6 +655,13 @@ def _render_video_attachments(
         mime_type = _VIDEO_MIME_TYPES.get(Path(filename).suffix.casefold())
         if mime_type is None:
             return match.group(0)
+        mode = display_modes.get(filename, "inline")
+        if mode in {"icon", "external", "hidden"}:
+            return _render_hidden_attachment(
+                filename,
+                match.group(2),
+                can_show_inline=True,
+            )
         source = f"{ATTACHMENTS_DIRECTORY}/{filename}"
         markdown_label = escape(match.group(2), quote=True)
         ai_controls = _attachment_ai_controls(
@@ -429,21 +669,18 @@ def _render_video_attachments(
             source,
             attachment_summaries,
             attachment_qa_results,
+            "video-external-open attachment-external-open",
         )
         return (
             '<span class="video-caret-slot" contenteditable="true">&#8203;</span>'
             '<span class="video-attachment" contenteditable="false" '
             f'data-attachment-path="{source}" '
             f'data-markdown-label="{markdown_label}">'
+            f'<span class="video-attachment-title">{match.group(2)}</span>'
             '<span class="video-screen">'
             '<span class="video-display">'
-            f'<span class="video-attachment-name">{match.group(2)}</span>'
             '<button class="video-preview-button" type="button">Play video</button>'
             "</span><span class=\"video-control-spacer\"></span></span>"
-            '<span class="video-actions">'
-            f'<a class="video-external-open" href="{source}">'
-            "Open with system app"
-            "</a></span>"
             f"{ai_controls}"
             "</span>"
             '<span class="video-caret-slot" contenteditable="true">&#8203;</span>'
@@ -456,21 +693,49 @@ def _render_document_attachments(
     html: str,
     attachment_summaries: dict[str, str] | None = None,
     attachment_qa_results: dict[str, AttachmentQuestionAnswer] | None = None,
+    display_modes: dict[str, str] | None = None,
 ) -> str:
     attachment_summaries = attachment_summaries or {}
     attachment_qa_results = attachment_qa_results or {}
+    display_modes = display_modes or {}
 
     def replace_link(match: re.Match[str]) -> str:
         filename = match.group(1)
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", filename):
             return match.group(0)
         suffix = Path(filename).suffix.casefold()
-        if suffix not in _DOCUMENT_PREVIEW_SUFFIXES:
+        mode = display_modes.get(filename, "inline")
+        audio_mime_type = _AUDIO_MIME_TYPES.get(suffix)
+        if suffix not in _DOCUMENT_PREVIEW_SUFFIXES and audio_mime_type is None:
+            if mode in {"icon", "external", "hidden"}:
+                return _render_hidden_attachment(
+                    filename,
+                    match.group(2),
+                    can_show_inline=False,
+                )
             return match.group(0)
+        if mode in {"icon", "external", "hidden"}:
+            return _render_hidden_attachment(
+                filename,
+                match.group(2),
+                can_show_inline=True,
+            )
         source = f"{ATTACHMENTS_DIRECTORY}/{filename}"
-        preview_kind = "md" if suffix == ".markdown" else suffix[1:]
+        if audio_mime_type is not None:
+            preview_kind = "audio"
+        elif suffix == ".markdown":
+            preview_kind = "md"
+        else:
+            preview_kind = suffix[1:]
         markdown_label = escape(match.group(2), quote=True)
-        if suffix == ".pdf":
+        if audio_mime_type is not None:
+            preview = (
+                '<audio controls preload="metadata">'
+                f'<source src="{source}" type="{audio_mime_type}">'
+                "Your browser does not support audio playback."
+                "</audio>"
+            )
+        elif suffix == ".pdf":
             preview_id = f"pdf-preview-{next(_PDF_PREVIEW_IDS)}"
             preview = (
                 f'<span class="pdf-preview-stage" data-preview-id="{preview_id}" '
@@ -487,6 +752,7 @@ def _render_document_attachments(
             source,
             attachment_summaries,
             attachment_qa_results,
+            "attachment-external-open",
         )
         return (
             '<span class="attachment-caret-slot" contenteditable="true">&#8203;</span>'
@@ -495,10 +761,6 @@ def _render_document_attachments(
             f'data-markdown-label="{markdown_label}">'
             f'<span class="attachment-preview-name">{match.group(2)}</span>'
             f"{preview}"
-            '<span class="attachment-actions">'
-            f'<a class="attachment-external-open" href="{source}">'
-            "Open with system app"
-            "</a></span>"
             f"{ai_controls}"
             "</span>"
             '<span class="attachment-caret-slot" contenteditable="true">&#8203;</span>'
@@ -512,6 +774,51 @@ def _document_previews_to_markdown_links(html: str) -> str:
         lambda match: (
             f'<a href="{match.group(1)}">{unescape(match.group(2))}</a>'
         ),
+        html,
+    )
+
+
+def _attachment_presentation_html_to_markdown(html: str) -> str:
+    def replace_hidden(match: re.Match[str]) -> str:
+        source, label, is_image = match.groups()
+        label = unescape(label)
+        if is_image == "true":
+            escaped_label = (
+                label.replace("\\", "\\\\")
+                .replace("[", r"\[")
+                .replace("]", r"\]")
+            )
+            return f"![{escaped_label}]({source})"
+        return f'<a href="{source}">{label}</a>'
+
+    html = _HIDDEN_ATTACHMENT_HTML_PATTERN.sub(replace_hidden, html)
+
+    def replace_external(match: re.Match[str]) -> str:
+        source, label, is_image = match.groups()
+        label = unescape(label)
+        if is_image == "true":
+            escaped_label = (
+                label.replace("\\", "\\\\")
+                .replace("[", r"\[")
+                .replace("]", r"\]")
+            )
+            return f"![{escaped_label}]({source})"
+        return f'<a href="{source}">{label}</a>'
+
+    html = _EXTERNAL_ATTACHMENT_HTML_PATTERN.sub(replace_external, html)
+
+    def replace_image_icon(match: re.Match[str]) -> str:
+        source, label = match.groups()
+        label = unescape(label)
+        escaped_label = (
+            label.replace("\\", "\\\\")
+            .replace("[", r"\[")
+            .replace("]", r"\]")
+        )
+        return f"![{escaped_label}]({source})"
+
+    return _IMAGE_ATTACHMENT_ICON_HTML_PATTERN.sub(
+        replace_image_icon,
         html,
     )
 
@@ -647,6 +954,10 @@ def _video_previews_to_markdown_links(html: str) -> str:
     return html.replace("\u200b", "")
 
 
+def _note_image_wrappers_to_markdown(html: str) -> str:
+    return _NOTE_IMAGE_WRAPPER_PATTERN.sub(lambda match: match.group(1), html)
+
+
 def _search_snippet(markdown: str, query: str, limit: int = 100) -> str:
     rendered = MARKDOWN.render(markdown)
     text = unescape(re.sub(r"<[^>]*>", " ", rendered))
@@ -683,6 +994,14 @@ def _load_editor_html() -> str:
 def _application_icon() -> QIcon:
     icon_path = Path(__file__).parent / "resources" / "icons" / "xreepad.ico"
     return QIcon(str(icon_path))
+
+
+def _read_gpl_license() -> str:
+    return (
+        package_files("xreepad")
+        .joinpath("resources", "GPL-3.0.txt")
+        .read_text(encoding="utf-8")
+    )
 
 
 def _attachment_icon() -> QIcon:
@@ -899,6 +1218,22 @@ class EditorBridge(QObject):
     @Slot(str, str)
     def tableWidthsChanged(self, note_id: str, widths_json: str) -> None:
         self.window._update_table_widths(note_id, widths_json)
+
+    @Slot(str, str, int)
+    def imageWidthChanged(
+        self, note_id: str, stored_name: str, width: int
+    ) -> None:
+        self.window._update_image_width(note_id, stored_name, width)
+
+    @Slot(str, str, str)
+    def attachmentDisplayModeChanged(
+        self, note_id: str, stored_name: str, mode: str
+    ) -> None:
+        self.window._update_attachment_display_mode(
+            note_id,
+            stored_name,
+            mode,
+        )
 
     @Slot(str, bool)
     def autoTitleFromPaste(self, text: str, body_was_empty: bool) -> None:
@@ -1723,6 +2058,14 @@ class MainWindow(QMainWindow):
         )
         markdown_action.setCheckable(True)
         view_menu.addAction(markdown_action)
+        reset_zoom_action = self._create_action(
+            "view.reset_zoom",
+            "Reset Zoom (100%)",
+            self._reset_editor_zoom,
+            shortcut="Ctrl+0",
+            icon="zoom-reset",
+        )
+        view_menu.addAction(reset_zoom_action)
         for key in self.editor_action_keys:
             self.actions[key].setEnabled(False)
 
@@ -1786,7 +2129,7 @@ class MainWindow(QMainWindow):
                 "insert.table",
                 "insert.link",
             ),
-            ("view.markdown",),
+            ("view.markdown", "view.reset_zoom"),
         )
         for group in toolbar_groups:
             self.note_toolbar.addSeparator()
@@ -1847,6 +2190,9 @@ class MainWindow(QMainWindow):
         self.editor.page().runJavaScript(
             f"window.setMarkdownSourceMode({str(markdown_mode).lower()});"
         )
+
+    def _reset_editor_zoom(self) -> None:
+        self.editor.setZoomFactor(1.0)
 
     def _focus_search(self) -> None:
         self.search_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
@@ -2827,6 +3173,110 @@ class MainWindow(QMainWindow):
         if note_id == self.current_note_id:
             self.current_note_metadata = metadata
 
+    def _update_image_width(
+        self, note_id: str, stored_name: str, width: int
+    ) -> None:
+        if self.store is None or note_id != self.current_note_id:
+            return
+        if (
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", stored_name)
+            or type(width) is not int
+            or not 48 <= width <= 10_000
+        ):
+            self._show_error("Could not save image size: invalid image dimensions.")
+            return
+        try:
+            note = self.store.get_note(note_id)
+            attachments = self.store.list_attachments(note_id)
+        except (KeyError, sqlite3.Error, ValueError) as error:
+            self._show_error(f"Could not inspect image attachment: {error}")
+            return
+        if note is None:
+            return
+        if not any(
+            attachment["stored_name"] == stored_name
+            and str(attachment["content_type"]).startswith("image/")
+            for attachment in attachments
+        ):
+            self._show_error("Could not save image size: attachment is not an image.")
+            return
+        metadata = dict(note["metadata"])
+        try:
+            image_widths = _validated_image_widths(
+                metadata.get("image_widths", {})
+            )
+        except ValueError as error:
+            self._show_error(f"Could not save image size: {error}")
+            return
+        image_widths[stored_name] = width
+        metadata["image_widths"] = image_widths
+        try:
+            self.store.update_note_metadata(note_id, metadata)
+        except (KeyError, OSError, sqlite3.Error, TypeError, ValueError) as error:
+            self._show_error(f"Could not save image size: {error}")
+            return
+        self.current_note_metadata = metadata
+
+    def _update_attachment_display_mode(
+        self, note_id: str, stored_name: str, mode: str
+    ) -> None:
+        if self.store is None or note_id != self.current_note_id:
+            return
+        if (
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", stored_name)
+            or not isinstance(mode, str)
+            or mode not in {"hidden", "inline"}
+        ):
+            self._show_error("Could not change attachment display: invalid selection.")
+            return
+        try:
+            note = self.store.get_note(note_id)
+            attachments = self.store.list_attachments(note_id)
+        except (KeyError, sqlite3.Error, ValueError) as error:
+            self._show_error(f"Could not inspect attachment display: {error}")
+            return
+        if note is None:
+            return
+        attachment = next(
+            (
+                item for item in attachments
+                if item["stored_name"] == stored_name
+            ),
+            None,
+        )
+        if attachment is None:
+            self._show_error("Could not change attachment display: attachment not found.")
+            return
+        inline_supported = _supports_inline_attachment(
+            stored_name,
+            str(attachment["content_type"]),
+        )
+        if mode == "inline" and not inline_supported:
+            self._show_error(
+                "Inline preview is not supported for this attachment type."
+            )
+            return
+        if mode == "hidden" and not inline_supported:
+            self._show_error("This attachment has no inline preview to hide.")
+            return
+        metadata = dict(note["metadata"])
+        try:
+            display_modes = _validated_attachment_display_modes(
+                metadata.get("attachment_display_modes")
+            )
+        except ValueError as error:
+            self._show_error(f"Could not change attachment display: {error}")
+            return
+        display_modes[stored_name] = mode
+        metadata["attachment_display_modes"] = display_modes
+        try:
+            self.store.update_note_metadata(note_id, metadata)
+        except (KeyError, OSError, sqlite3.Error, TypeError, ValueError) as error:
+            self._show_error(f"Could not save attachment display: {error}")
+            return
+        self.current_note_metadata = metadata
+        self._send_current_document()
+
     def _send_current_document(self, previous_markdown: str | None = None) -> None:
         if not self._editor_ready:
             return
@@ -2864,6 +3314,8 @@ class MainWindow(QMainWindow):
             markdown,
             summaries,
             self._attachment_qa_results,
+            self.current_note_metadata.get("image_widths"),
+            self.current_note_metadata.get("attachment_display_modes"),
         )
         store = self.store
         if store is None:
@@ -2986,6 +3438,8 @@ class MainWindow(QMainWindow):
                 preview.hide()
 
     def _html_to_markdown(self, html: str) -> str:
+        html = _attachment_presentation_html_to_markdown(html)
+        html = _note_image_wrappers_to_markdown(html)
         html = _document_previews_to_markdown_links(html)
         html = _video_previews_to_markdown_links(html)
         return GfmMarkdownConverter(
@@ -3212,7 +3666,8 @@ class MainWindow(QMainWindow):
             item.setToolTip(
                 f"{name}\n"
                 f"{attachment['file_size']} bytes\n"
-                "Double-click to open with the system app."
+                "Double-click to open with the system app; "
+                "right-click for attachment actions."
             )
             self.attachment_list.addItem(item)
         self._update_cross_attachment_question_button()
@@ -3440,12 +3895,23 @@ class MainWindow(QMainWindow):
             )
             return None
 
-        model = str(self.settings.value("ai/ollamaModel", "", type=str))
+        model = str(self.settings.value("ai/ollamaModel", "", type=str)).strip()
         if model not in models:
+            if not model:
+                model, accepted = QInputDialog.getItem(
+                    self,
+                    "Select Ollama model",
+                    "Choose an installed Ollama model:",
+                    models,
+                    0,
+                    False,
+                )
+                if not accepted or model not in models:
+                    return None
+                self.settings.setValue("ai/ollamaModel", model)
+                return model
             message = (
-                "Select an installed Ollama model in Edit > Preferences."
-                if not model
-                else f"The preferred Ollama model '{model}' is not installed. "
+                f"The preferred Ollama model '{model}' is not installed. "
                 "Choose another model in Edit > Preferences."
             )
             self._show_error(message)
@@ -4103,27 +4569,27 @@ class MainWindow(QMainWindow):
         stored_name = item.data(ATTACHMENT_NAME_ROLE)
         if not isinstance(stored_name, str):
             return
-        if Path(stored_name).suffix.casefold() not in _AI_ATTACHMENT_SUFFIXES:
-            return
 
         menu = QMenu(self)
-        summary_action = menu.addAction("Summarize attachment")
-        summary_action.triggered.connect(
-            lambda: self._generate_attachment_summary(stored_name)
-        )
-        summaries = self.current_note_metadata.get("attachment_summaries", {})
-        if isinstance(summaries, dict) and isinstance(
-            summaries.get(stored_name), str
-        ):
-            view_summary_action = menu.addAction("View saved summary")
-            view_summary_action.triggered.connect(
-                lambda: self._show_saved_attachment_summary(stored_name)
+        if Path(stored_name).suffix.casefold() in _AI_ATTACHMENT_SUFFIXES:
+            summary_action = menu.addAction("Summarize attachment")
+            summary_action.triggered.connect(
+                lambda: self._generate_attachment_summary(stored_name)
             )
-        question_action = menu.addAction("Ask about attachment...")
-        question_action.triggered.connect(
-            lambda: self._ask_attachment_question_from_menu(stored_name)
-        )
-        menu.exec(self.attachment_list.mapToGlobal(position))
+            summaries = self.current_note_metadata.get("attachment_summaries", {})
+            if isinstance(summaries, dict) and isinstance(
+                summaries.get(stored_name), str
+            ):
+                view_summary_action = menu.addAction("View saved summary")
+                view_summary_action.triggered.connect(
+                    lambda: self._show_saved_attachment_summary(stored_name)
+                )
+            question_action = menu.addAction("Ask about attachment...")
+            question_action.triggered.connect(
+                lambda: self._ask_attachment_question_from_menu(stored_name)
+            )
+        if menu.actions():
+            menu.exec(self.attachment_list.mapToGlobal(position))
 
     def _show_saved_attachment_summary(self, stored_name: str) -> None:
         summaries = self.current_note_metadata.get("attachment_summaries", {})
@@ -4258,7 +4724,7 @@ class MainWindow(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle("About XreePad")
         dialog.setWindowIcon(_application_icon())
-        dialog.setFixedWidth(390)
+        dialog.setFixedWidth(480)
         layout = QVBoxLayout(dialog)
 
         header = QHBoxLayout()
@@ -4277,6 +4743,98 @@ class MainWindow(QMainWindow):
         header.addLayout(description, 1)
         layout.addLayout(header)
 
+        version = QLabel(f"Version {__version__}", dialog)
+        copyright_notice = QLabel("Copyright © Aksan", dialog)
+        license_notice = QLabel(
+            "Licensed under the GNU General Public License, version 3 "
+            "(GPL-3.0-only).",
+            dialog,
+        )
+        warranty_notice = QLabel(
+            "This program comes with ABSOLUTELY NO WARRANTY. This is free "
+            "software, and you may redistribute it under the terms of GPLv3.",
+            dialog,
+        )
+        warranty_notice.setWordWrap(True)
+        layout.addWidget(version)
+        layout.addWidget(copyright_notice)
+        layout.addWidget(license_notice)
+        layout.addWidget(warranty_notice)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, dialog)
+        buttons.rejected.connect(dialog.reject)
+        license_button = QPushButton("View License", dialog)
+        third_party_button = QPushButton("Third-Party Licenses", dialog)
+        source_button = QPushButton("Source Code", dialog)
+        buttons.addButton(
+            license_button,
+            QDialogButtonBox.ButtonRole.ActionRole,
+        )
+        buttons.addButton(
+            third_party_button,
+            QDialogButtonBox.ButtonRole.ActionRole,
+        )
+        buttons.addButton(
+            source_button,
+            QDialogButtonBox.ButtonRole.ActionRole,
+        )
+        license_button.clicked.connect(
+            lambda _checked=False: self._show_license_dialog()
+        )
+        third_party_button.clicked.connect(
+            lambda _checked=False: self._show_third_party_licenses()
+        )
+        source_button.clicked.connect(
+            lambda: self._open_link("https://github.com/aksan-kurdin/xreepad")
+        )
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    def _show_license_dialog(self) -> None:
+        try:
+            license_text = _read_gpl_license()
+        except OSError as error:
+            self._show_error(f"Could not read the GPL license: {error}")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("GNU General Public License v3")
+        dialog.setWindowIcon(_application_icon())
+        dialog.resize(760, 600)
+        layout = QVBoxLayout(dialog)
+        text = QTextBrowser(dialog)
+        text.setPlainText(license_text)
+        layout.addWidget(text)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, dialog)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    def _show_third_party_licenses(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Third-Party Licenses")
+        dialog.setWindowIcon(_application_icon())
+        dialog.setMinimumSize(560, 360)
+        layout = QVBoxLayout(dialog)
+        notices = QTextBrowser(dialog)
+        notices.setOpenExternalLinks(True)
+        notices.setHtml(
+            "<p>License information for XreePad's direct dependencies:</p>"
+            "<ul>"
+            "<li><a href='https://doc.qt.io/qtforpython-6/licenses.html'>"
+            "PySide6 / Qt for Python</a> — licensing and third-party notices</li>"
+            "<li><a href='https://github.com/executablebooks/markdown-it-py/"
+            "blob/master/LICENSE'>markdown-it-py</a> — MIT</li>"
+            "<li><a href='https://github.com/matthewwithanm/python-markdownify/"
+            "blob/develop/LICENSE'>markdownify</a> — MIT</li>"
+            "<li><a href='https://github.com/SYSTRAN/faster-whisper/blob/"
+            "master/LICENSE'>faster-whisper (optional)</a> — MIT</li>"
+            "<li><a href='https://github.com/PyAV-Org/PyAV/blob/main/"
+            "LICENSE.txt'>av (optional)</a> — BSD 3-Clause</li>"
+            "</ul>"
+            "<p>Transitive dependencies may include additional notices.</p>"
+        )
+        layout.addWidget(notices)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, dialog)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)

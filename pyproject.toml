@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "xreepad"
 version = "0.1.0"
 description = "A local-first hierarchical notes desktop app"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = [
     "PySide6>=6.8",
@@ -27,6 +28,7 @@ xreepad = [
     "resources/*.html",
     "resources/*.js",
     "resources/*.css",
+    "resources/*.txt",
     "resources/icons/*.svg",
     "resources/icons/*.ico",
 ]

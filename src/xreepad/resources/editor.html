@@ -123,6 +123,49 @@
       height: auto;
     }
 
+    #visual .note-image-wrapper {
+      position: relative;
+      display: inline-flex;
+      flex-direction: column;
+      align-items: flex-start;
+      max-width: 100%;
+      margin: 4px 2px;
+      line-height: normal;
+      vertical-align: middle;
+    }
+
+    #visual .note-image-visual {
+      position: relative;
+      display: inline-block;
+      box-sizing: border-box;
+      max-width: 100%;
+      padding: 4px;
+      border: 1px solid #8c959f;
+      border-radius: 3px;
+      line-height: 0;
+    }
+
+    #visual .note-image-visual img {
+      display: block;
+      max-width: 100%;
+      height: auto;
+    }
+
+    #visual .note-image-resize-handle {
+      position: absolute;
+      right: -1px;
+      bottom: -1px;
+      width: 14px;
+      height: 14px;
+      box-sizing: border-box;
+      border: 2px solid #ffffff;
+      border-radius: 2px;
+      background: #0969da;
+      box-shadow: 0 0 0 1px #0969da;
+      cursor: nwse-resize;
+      touch-action: none;
+    }
+
     #visual .video-caret-slot,
     #visual .attachment-caret-slot {
       display: inline-block;
@@ -156,8 +199,21 @@
       vertical-align: top;
     }
 
+    #visual .document-attachment.document-audio {
+      width: min(480px, calc(100vw - 32px));
+    }
+
+    #visual .document-audio audio {
+      box-sizing: border-box;
+      display: block;
+      width: 100%;
+      max-width: 100%;
+      padding: 8px;
+    }
+
     #visual .attachment-preview-name {
       padding: 8px 10px;
+      color: #0969da;
       font-weight: 600;
       overflow-wrap: anywhere;
     }
@@ -236,7 +292,83 @@
     }
 
     #visual .attachment-actions {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
       padding: 8px;
+      line-height: normal;
+    }
+
+    #visual .attachment-actions .attachment-summary-generate {
+      display: inline-block;
+      margin: 0;
+    }
+
+    #visual .attachment-hide {
+      padding: 6px 10px;
+      border: 1px solid #d0d7de;
+      border-radius: 5px;
+      background: #ffffff;
+      color: #0969da;
+      cursor: pointer;
+      font: inherit;
+      font-size: 13px;
+    }
+
+    #visual .hidden-attachment {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin: 4px 2px;
+      vertical-align: middle;
+    }
+
+    #visual .hidden-attachment .attachment-hidden-open {
+      display: inline-flex;
+      width: 22px;
+      height: 22px;
+      align-items: center;
+      justify-content: center;
+      color: #0969da;
+    }
+
+    #visual .hidden-attachment .attachment-hidden-open::before {
+      width: 18px;
+      height: 18px;
+      margin-right: 0;
+    }
+
+    #visual .hidden-attachment-name {
+      padding: 3px 7px;
+      border-radius: 4px;
+      background: #dbeafe;
+      color: #1e3a8a;
+      font-size: 13px;
+      overflow-wrap: anywhere;
+    }
+
+    #visual .attachment-show-inline {
+      display: inline-flex;
+      width: 24px;
+      height: 24px;
+      align-items: center;
+      justify-content: center;
+      padding: 2px;
+      border: 0;
+      background: transparent;
+      color: #0969da;
+      cursor: pointer;
+    }
+
+    #visual .attachment-show-inline svg {
+      width: 18px;
+      height: 18px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
     }
 
     #visual .attachment-summary-generate {
@@ -367,16 +499,11 @@
       display: block;
     }
 
-    #visual .video-attachment-name {
-      position: absolute;
-      top: 10px;
-      left: 10px;
-      color: #f0f6fc;
+    #visual .video-attachment-title {
+      padding: 8px 10px;
+      color: #0969da;
+      font-weight: 600;
       overflow-wrap: anywhere;
-    }
-
-    #visual .video-actions {
-      padding: 8px;
     }
 
     #visual .video-preview-button,
@@ -534,6 +661,7 @@
     let editorSelectionInTable = false;
     let activeTableCell = null;
     let resizeState = null;
+    let imageResizeState = null;
     let tableWidthSaveTimer = null;
     let activeVideoAttachment = null;
     let videoOverlayTimer = null;
@@ -620,6 +748,8 @@
     function setDocument(markdown, html, metadata, noteId, previousMarkdown) {
       stopVideoPreview();
       flushTableWidths();
+      imageResizeState = null;
+      visual.style.cursor = "";
       lastVisualSelection = null;
       if (historyTimer !== null) {
         clearTimeout(historyTimer);
@@ -1901,6 +2031,18 @@
     visual.addEventListener("input", scheduleInlinePdfPreviewGeometry);
 
     visual.addEventListener("click", function(event) {
+      const button = event.target.closest(
+        "button.attachment-hide, button.attachment-show-inline"
+      );
+      if (!button || !bridge || !currentNoteId) return;
+      const storedName = button.dataset.attachmentName || "";
+      const mode = button.dataset.displayMode || "";
+      if (!storedName || (mode !== "hidden" && mode !== "inline")) return;
+      event.preventDefault();
+      bridge.attachmentDisplayModeChanged(currentNoteId, storedName, mode);
+    });
+
+    visual.addEventListener("click", function(event) {
       const button = event.target.closest("button.attachment-summary-generate");
       if (!button || !bridge) return;
       const attachmentPath = button.dataset.attachmentPath || "";
@@ -1971,6 +2113,35 @@
       bridge.openLink(target);
     });
     visual.addEventListener("pointermove", function(event) {
+      if (imageResizeState) {
+        if (event.pointerId !== imageResizeState.pointerId) return;
+        const wrapper = imageResizeState.wrapper;
+        const frame = wrapper.querySelector(".note-image-visual");
+        if (!frame) return;
+        const frameStyle = window.getComputedStyle(frame);
+        const frameWidth = parseFloat(frameStyle.paddingLeft)
+          + parseFloat(frameStyle.paddingRight)
+          + parseFloat(frameStyle.borderLeftWidth)
+          + parseFloat(frameStyle.borderRightWidth);
+        const parentWidth = wrapper.parentElement.getBoundingClientRect().width;
+        const maxWidth = Math.max(
+          48,
+          Math.min(10000, Math.floor(parentWidth - frameWidth))
+        );
+        const width = Math.max(
+          48,
+          Math.min(
+            maxWidth,
+            Math.round(
+              imageResizeState.startWidth + event.clientX - imageResizeState.startX
+            )
+          )
+        );
+        imageResizeState.width = width;
+        imageResizeState.image.style.width = `${width}px`;
+        imageResizeState.image.style.height = "auto";
+        return;
+      }
       if (resizeState) {
         if (event.pointerId !== resizeState.pointerId) return;
         const widths = resizeState.widths.slice();
@@ -1984,10 +2155,33 @@
         saveTableWidthsFor(resizeState.table, widths);
         return;
       }
-      visual.style.cursor = resizeTargetAt(event) ? "col-resize" : "";
+      visual.style.cursor = event.target.closest(".note-image-resize-handle")
+        ? "nwse-resize"
+        : resizeTargetAt(event)
+          ? "col-resize"
+          : "";
     });
     visual.addEventListener("pointerdown", function(event) {
       if (event.button !== 0) return;
+      const imageHandle = event.target.closest(".note-image-resize-handle");
+      if (imageHandle) {
+        const wrapper = imageHandle.closest(".note-image-wrapper");
+        const image = wrapper && wrapper.querySelector("img");
+        const storedName = wrapper && wrapper.dataset.attachmentName;
+        if (!wrapper || !image || !storedName) return;
+        event.preventDefault();
+        imageResizeState = {
+          pointerId: event.pointerId,
+          wrapper: wrapper,
+          image: image,
+          storedName: storedName,
+          startX: event.clientX,
+          startWidth: image.getBoundingClientRect().width,
+          width: Math.round(image.getBoundingClientRect().width)
+        };
+        visual.setPointerCapture(event.pointerId);
+        return;
+      }
       const target = resizeTargetAt(event);
       if (!target) return;
       const widths = readColumnWidths(target.table);
@@ -2002,6 +2196,22 @@
       };
       visual.setPointerCapture(event.pointerId);
     });
+    function finishImageResize(event) {
+      if (
+        !imageResizeState ||
+        event.pointerId !== imageResizeState.pointerId
+      ) return;
+      const state = imageResizeState;
+      imageResizeState = null;
+      visual.style.cursor = "";
+      if (bridge && currentNoteId) {
+        bridge.imageWidthChanged(
+          currentNoteId,
+          state.storedName,
+          Math.round(state.width)
+        );
+      }
+    }
     function finishColumnResize(event) {
       if (!resizeState || event.pointerId !== resizeState.pointerId) return;
       resizeState = null;
@@ -2010,6 +2220,8 @@
       visualDirty = true;
       emitChange();
     }
+    visual.addEventListener("pointerup", finishImageResize);
+    visual.addEventListener("pointercancel", finishImageResize);
     visual.addEventListener("pointerup", finishColumnResize);
     visual.addEventListener("pointercancel", finishColumnResize);
     visual.addEventListener("contextmenu", function(event) {

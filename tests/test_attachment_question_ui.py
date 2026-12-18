@@ -76,6 +76,33 @@ class AttachmentQuestionUiTests(unittest.TestCase):
         self.assertEqual(selected, "model-b")
         get_item.assert_not_called()
 
+    def test_ollama_model_prompts_and_saves_when_preference_is_missing(self) -> None:
+        window = MainWindow.__new__(MainWindow)
+        window.settings = MagicMock()
+        window.settings.value.return_value = ""
+
+        with (
+            patch("xreepad.main.OllamaProvider") as provider_type,
+            patch(
+                "xreepad.main.QInputDialog.getItem",
+                return_value=("model-b", True),
+            ) as get_item,
+            patch.object(MainWindow, "_show_error") as show_error,
+        ):
+            provider_type.return_value.list_models.return_value = [
+                "model-a",
+                "model-b",
+            ]
+            selected = window._select_ollama_model()
+
+        self.assertEqual(selected, "model-b")
+        window.settings.setValue.assert_called_once_with(
+            "ai/ollamaModel",
+            "model-b",
+        )
+        get_item.assert_called_once()
+        show_error.assert_not_called()
+
     def test_ollama_model_explains_when_no_models_are_installed(self) -> None:
         window = MainWindow.__new__(MainWindow)
         with (

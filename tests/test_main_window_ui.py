@@ -4,10 +4,88 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QEvent, Qt
 
-from xreepad.main import MainWindow
+from xreepad.main import MainWindow, _read_gpl_license
 
 
 class MainWindowUiTests(unittest.TestCase):
+    def test_reset_editor_zoom_restores_one_hundred_percent(self) -> None:
+        window = MainWindow.__new__(MainWindow)
+        window.editor = Mock()
+
+        MainWindow._reset_editor_zoom(window)
+
+        window.editor.setZoomFactor.assert_called_once_with(1.0)
+
+    def test_image_resize_persists_width_without_dropping_other_metadata(self) -> None:
+        window = MainWindow.__new__(MainWindow)
+        window.current_note_id = "note-id"
+        window.current_note_metadata = {}
+        window.store = Mock()
+        window.store.get_note.return_value = {
+            "metadata": {"table_widths": [[120, 240]]},
+        }
+        window.store.list_attachments.return_value = [
+            {"stored_name": "photo.png", "content_type": "image/png"},
+        ]
+        window._show_error = Mock()
+
+        MainWindow._update_image_width(window, "note-id", "photo.png", 320)
+
+        expected_metadata = {
+            "table_widths": [[120, 240]],
+            "image_widths": {"photo.png": 320},
+        }
+        window.store.update_note_metadata.assert_called_once_with(
+            "note-id",
+            expected_metadata,
+        )
+        self.assertEqual(window.current_note_metadata, expected_metadata)
+        window._show_error.assert_not_called()
+
+    def test_attachment_display_mode_persists_and_renders_again(self) -> None:
+        window = MainWindow.__new__(MainWindow)
+        window.current_note_id = "note-id"
+        window.current_note_metadata = {}
+        window.store = Mock()
+        window.store.get_note.return_value = {
+            "metadata": {"table_widths": [[120, 240]]},
+        }
+        window.store.list_attachments.return_value = [
+            {"stored_name": "photo.png", "content_type": "image/png"},
+        ]
+        window._show_error = Mock()
+        window._send_current_document = Mock()
+
+        MainWindow._update_attachment_display_mode(
+            window,
+            "note-id",
+            "photo.png",
+            "hidden",
+        )
+
+        expected_metadata = {
+            "table_widths": [[120, 240]],
+            "attachment_display_modes": {"photo.png": "hidden"},
+        }
+        window.store.update_note_metadata.assert_called_once_with(
+            "note-id",
+            expected_metadata,
+        )
+        self.assertEqual(window.current_note_metadata, expected_metadata)
+        window._send_current_document.assert_called_once_with()
+        window._show_error.assert_not_called()
+
+    def test_gpl_v3_license_is_bundled_with_the_app(self) -> None:
+        root_license = Path(__file__).resolve().parents[1] / "LICENSE"
+        bundled_license = _read_gpl_license()
+
+        self.assertEqual(
+            bundled_license,
+            root_license.read_text(encoding="utf-8"),
+        )
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", bundled_license)
+        self.assertIn("Version 3, 29 June 2007", bundled_license)
+
     def test_last_active_note_is_remembered_per_notebook(self) -> None:
         window = MainWindow.__new__(MainWindow)
         window.settings = Mock()
